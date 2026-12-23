@@ -66,7 +66,9 @@ CHALLENGE_MARKERS = (
 
 
 def _looks_like_challenge(status_code: int, text: str) -> bool:
-    if status_code not in (403, 429, 503):
+    # HTTP 429 is rate-limiting and should always be handled via adaptive backoff/retries,
+    # even when the error page is served by Cloudflare.
+    if status_code not in (403, 503):
         return False
     lower = text[:8000].lower()
     return any(marker in lower for marker in CHALLENGE_MARKERS)
@@ -138,6 +140,8 @@ class AdaptivePacer:
             if ra is not None:
                 next_delay = min(self.max_delay, max(next_delay, ra))
             self.current_delay = next_delay
+            # Coordinate cooldown across all worker threads so siblings don't burst during backoff
+            self._next_allowed_at = max(self._next_allowed_at, time.monotonic() + next_delay)
             return next_delay
 
 
@@ -203,9 +207,13 @@ class HttpClient:
         if headers:
             merged_headers.update(headers)
 
+        max_attempts = max(self.max_retries, 5)
         last_err: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            self._throttle()
+        skip_throttle = False
+        for attempt in range(1, max_attempts + 1):
+            if not skip_throttle:
+                self._throttle()
+            skip_throttle = False
             try:
                 resp = self._get_session().request(
                     method=method,
@@ -221,6 +229,7 @@ class HttpClient:
                 last_err = exc
                 if attempt < self.max_retries:
                     self._sleep(min(2.0 * attempt, 6.0))
+                    skip_throttle = True
                     continue
                 raise FetchError(f"Erro de conexão ao acessar {url}: {exc}") from exc
 
@@ -230,12 +239,18 @@ class HttpClient:
                 if status == 200:
                     self._pacer.on_success()
                     return resp.content, resp.headers.get("Content-Type", "")
-                if status in (429, 403, 500, 502, 503, 504) and attempt < self.max_retries:
-                    if status in (429, 403):
+                if status == 429 and attempt < max_attempts:
+                    wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
+                    self._sleep(wait)
+                    skip_throttle = True
+                    continue
+                if status in (403, 500, 502, 503, 504) and attempt < self.max_retries:
+                    if status == 403:
                         wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
                     else:
                         wait = min(2.0 * attempt, 8.0)
                     self._sleep(wait)
+                    skip_throttle = True
                     continue
                 raise FetchError(f"HTTP {status} ao baixar mídia de {url}")
 
@@ -251,13 +266,21 @@ class HttpClient:
                 self._pacer.on_success()
                 return text
 
-            if status in (429, 403) and attempt < self.max_retries:
+            if status == 429 and attempt < max_attempts:
                 wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
                 self._sleep(wait)
+                skip_throttle = True
+                continue
+
+            if status == 403 and attempt < self.max_retries:
+                wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
+                self._sleep(wait)
+                skip_throttle = True
                 continue
 
             if status in (500, 502, 503, 504) and attempt < self.max_retries:
                 self._sleep(min(2.0 * attempt, 12.0))
+                skip_throttle = True
                 continue
 
             raise FetchError(f"HTTP {status} ao acessar {url}")

@@ -24,7 +24,7 @@ from scraper.cache import NovelCache, cache_key_from_url
 from scraper.cleaner import clean_chapter_html
 from scraper.epub_builder import build_novel_volumes
 from scraper.html_builder import build_novel_html_volumes
-from scraper.http_client import AdaptivePacer, HttpClient
+from scraper.http_client import AdaptivePacer, BlockedError, HttpClient
 from scraper.models import ChapterContent, ChapterRef, NovelInfo
 from scraper.translator import GeminiTranslator, GoogleWebTranslator, TranslationError, create_translator
 
@@ -1331,6 +1331,51 @@ def test_parallel_baixar_preserves_chapter_order_in_html(tmp_path: Path, monkeyp
     soup = BeautifulSoup(html_file.read_text(encoding="utf-8"), "lxml")
     article_ids = [a["id"] for a in soup.select("main > article")]
     assert article_ids == [f"cap-{i}" for i in range(1, 9)]
+
+
+def test_cloudflare_429_retries_with_backoff_instead_of_aborting():
+    class Resp:
+        def __init__(self, status_code: int, text: str, headers: dict | None = None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {}
+            self.content = text.encode("utf-8")
+
+    # 429 served with Cloudflare wording must retry with adaptive backoff (NOT raise BlockedError)
+    queue = [
+        Resp(429, "<html><title>Just a moment...</title>Too many requests</html>", {"Retry-After": "3"}),
+        Resp(200, "<html><body>Chapter OK</body></html>"),
+    ]
+    sleeps: list[float] = []
+
+    class FakeSess:
+        def request(self, **kwargs):
+            return queue.pop(0)
+
+        def close(self):
+            pass
+
+    client = HttpClient(delay=0.5, _session=FakeSess(), _sleep_fn=sleeps.append)
+    assert client.get("https://novelfull.net/ch-155") == "<html><body>Chapter OK</body></html>"
+    assert 3.0 in sleeps
+
+    # Real 403 Cloudflare CAPTCHA/Turnstile still raises BlockedError immediately
+    queue_403 = [Resp(403, "<html><title>Just a moment...</title>challenges.cloudflare.com</html>")]
+
+    class FakeSess403:
+        def request(self, **kwargs):
+            return queue_403.pop(0)
+
+        def close(self):
+            pass
+
+    client403 = HttpClient(delay=0.5, _session=FakeSess403(), _sleep_fn=lambda _: None)
+    try:
+        client403.get("https://novelfull.net/blocked")
+        assert False, "Expected BlockedError on HTTP 403 Cloudflare challenge"
+    except BlockedError:
+        pass
+
 
 
 
