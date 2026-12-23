@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import copy
+import html
+import re
+
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+
+REMOVE_TAGS = {
+    "script",
+    "style",
+    "noscript",
+    "iframe",
+    "form",
+    "button",
+    "input",
+    "select",
+    "textarea",
+    "svg",
+    "canvas",
+    "nav",
+    "footer",
+    "aside",
+    "ins",
+    "audio",
+    "video",
+    "object",
+    "embed",
+}
+
+JUNK_CLASS_ID_RE = re.compile(
+    r"(?:^|[-_\s])("
+    r"ads?|advert|adsense|ad-box|ad-container|banner|promo|sponsor|"
+    r"share|sharedaddy|social|jp-relatedposts|related|"
+    r"comment|comments|disqus|nav|navigation|pagination|chapter-nav|"
+    r"prev-next|next-prev|donate|patreon|ko-fi|kofi|paypal|discord|"
+    r"popup|modal|toast|cookie|watermark|anti-scrape|piracy|notice-box|"
+    r"code-block|ai-viewport|ezoic|pubfuture|mgid|taboola|outbrain"
+    r")(?:$|[-_\s])",
+    re.IGNORECASE,
+)
+
+HIDDEN_STYLE_RE = re.compile(
+    r"(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|$)|font-size\s*:\s*0)",
+    re.IGNORECASE,
+)
+
+BOILERPLATE_LINE_RE = re.compile(
+    r"^(?:"
+    r"(?:previous|next)\s+chapter|"
+    r"(?:cap[íi]tulo\s+anterior|pr[óo]ximo\s+cap[íi]tulo)|"
+    r"read\s+(?:latest|more|free)\s+chapters?\s+at\b|"
+    r"visit\s+\S+\s+for\s+(?:extra|more|latest)|"
+    r"the\s+source\s+of\s+this\s+content\s+is\b|"
+    r"this\s+(?:chapter|novel)\s+(?:is\s+)?(?:uploaded|hosted|stolen|pirated)\b|"
+    r"if\s+you\s+find\s+any\s+errors?\s*\(broken\s+links|"
+    r"please\s+(?:report|bookmark|support\s+us\s+on\s+patreon)|"
+    r"leia\s+(?:mais|em)\s+https?://|"
+    r"tradu[çc][ãa]o\s*:\s*.*revis[ãa]o\s*:$"
+    r")",
+    re.IGNORECASE,
+)
+
+ALLOWED_INLINE_TAGS = {"em", "i", "strong", "b", "u", "s", "del", "sup", "sub", "code", "br"}
+
+
+def _normalize_text(text: str) -> str:
+    text = text.replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", "")
+    text = re.sub(r"[ \t\r\n]+", " ", text)
+    return text.strip()
+
+
+def _is_hidden_tag(tag: Tag) -> bool:
+    if tag.has_attr("hidden"):
+        return True
+    style = tag.get("style")
+    if isinstance(style, str) and HIDDEN_STYLE_RE.search(style):
+        return True
+    aria_hidden = tag.get("aria-hidden")
+    if isinstance(aria_hidden, str) and aria_hidden.lower() == "true":
+        return True
+    return False
+
+
+def _is_junk_tag(tag: Tag) -> bool:
+    classes = tag.get("class") or []
+    if isinstance(classes, str):
+        classes = [classes]
+    tag_id = tag.get("id") or ""
+    combined = " ".join([*classes, str(tag_id)]).strip()
+    if combined and JUNK_CLASS_ID_RE.search(combined):
+        return True
+    return False
+
+
+def _sanitize_inline_html(element: Tag) -> str:
+    """Serialize inline content keeping only clean book formatting tags."""
+    parts: list[str] = []
+    for child in element.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            txt = str(child).replace("\xa0", " ").replace("\u200b", "")
+            parts.append(html.escape(txt))
+        elif isinstance(child, Tag):
+            name = child.name.lower()
+            if name in REMOVE_TAGS or _is_hidden_tag(child):
+                continue
+            if name == "br":
+                parts.append("<br/>")
+            elif name in ALLOWED_INLINE_TAGS:
+                inner = _sanitize_inline_html(child)
+                if inner.strip():
+                    mapped = {"i": "em", "b": "strong"}.get(name, name)
+                    parts.append(f"<{mapped}>{inner}</{mapped}>")
+            else:
+                parts.append(_sanitize_inline_html(child))
+    result = "".join(parts)
+    result = re.sub(r"[ \t]+", " ", result)
+    return result.strip()
+
+
+def _sanitize_table(table: Tag) -> str:
+    """Keep simple clean tables (useful for LitRPG status screens)."""
+    rows_html: list[str] = []
+    for tr in table.find_all("tr"):
+        cells: list[str] = []
+        for cell in tr.find_all(["th", "td"], recursive=False):
+            tag_name = cell.name.lower()
+            inner = _sanitize_inline_html(cell)
+            cells.append(f"<{tag_name}>{inner}</{tag_name}>")
+        if cells:
+            rows_html.append(f"<tr>{''.join(cells)}</tr>")
+    if not rows_html:
+        return ""
+    return f"<table>{''.join(rows_html)}</table>"
+
+
+def _split_br_blocks(container: Tag) -> list[str]:
+    """Split a container that uses <br> tags instead of <p> into clean paragraphs."""
+    chunks: list[str] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        joined = "".join(current).strip()
+        joined = re.sub(r"\s+", " ", joined)
+        if joined:
+            chunks.append(joined)
+        current.clear()
+
+    for child in container.children:
+        if isinstance(child, Comment):
+            continue
+        if isinstance(child, NavigableString):
+            txt = str(child).replace("\xa0", " ").replace("\u200b", "")
+            for line in txt.splitlines():
+                if line.strip():
+                    current.append(html.escape(line.strip()) + " ")
+        elif isinstance(child, Tag):
+            name = child.name.lower()
+            if name == "br":
+                flush()
+            elif name in ALLOWED_INLINE_TAGS:
+                inner = _sanitize_inline_html(child)
+                if inner:
+                    mapped = {"i": "em", "b": "strong"}.get(name, name)
+                    current.append(f"<{mapped}>{inner}</{mapped}> ")
+            else:
+                inner = _sanitize_inline_html(child)
+                if inner:
+                    current.append(inner + " ")
+    flush()
+    return [f"<p>{chunk}</p>" for chunk in chunks if chunk]
+
+
+def clean_chapter_html(container: Tag, chapter_title: str = "") -> str:
+    """Clean raw scraped chapter container into clean XHTML blocks for EPUB."""
+    root = copy.copy(container)
+    # Deep-parse copy so we don't mutate caller's soup
+    soup = BeautifulSoup(str(root), "lxml")
+    body_root = soup.find()
+    if body_root is None:
+        return ""
+    # lxml wraps fragments in <html><body>...
+    if body_root.name == "html" and body_root.body:
+        children = [c for c in body_root.body.children if isinstance(c, Tag)]
+        body_root = children[0] if len(children) == 1 else body_root.body
+
+    for comment in body_root.find_all(string=lambda s: isinstance(s, Comment)):
+        comment.extract()
+
+    for tag in list(body_root.find_all(True)):
+        if tag.attrs is None:
+            continue
+        if tag.name.lower() in REMOVE_TAGS or _is_hidden_tag(tag) or _is_junk_tag(tag):
+            tag.decompose()
+
+    blocks: list[str] = []
+    block_tags = {"p", "h1", "h2", "h3", "h4", "blockquote", "hr", "table", "ul", "ol"}
+
+    def walk(node: Tag) -> None:
+        has_block_children = any(
+            isinstance(ch, Tag) and (ch.name.lower() in block_tags or ch.find(block_tags))
+            for ch in node.children
+        )
+
+        if not has_block_children:
+            # Handle <div> or container with text separated by <br>
+            if node.find("br"):
+                blocks.extend(_split_br_blocks(node))
+            else:
+                inner = _sanitize_inline_html(node)
+                if inner:
+                    blocks.append(f"<p>{inner}</p>")
+            return
+
+        inline_buf: list[str] = []
+
+        def flush_inline() -> None:
+            joined = re.sub(r"\s+", " ", "".join(inline_buf)).strip()
+            if joined:
+                blocks.append(f"<p>{joined}</p>")
+            inline_buf.clear()
+
+        for child in node.children:
+            if isinstance(child, Comment):
+                continue
+            if isinstance(child, NavigableString):
+                txt = _normalize_text(str(child))
+                if txt:
+                    inline_buf.append(html.escape(txt) + " ")
+                continue
+            if not isinstance(child, Tag):
+                continue
+
+            name = child.name.lower()
+            if name == "hr":
+                flush_inline()
+                blocks.append("<hr/>")
+            elif name == "p":
+                flush_inline()
+                # Some sites put <br><br> inside a single <p>
+                if len(child.find_all("br")) >= 2:
+                    blocks.extend(_split_br_blocks(child))
+                else:
+                    inner = _sanitize_inline_html(child)
+                    if inner:
+                        blocks.append(f"<p>{inner}</p>")
+            elif name in {"h1", "h2", "h3", "h4"}:
+                flush_inline()
+                inner = _sanitize_inline_html(child)
+                if inner:
+                    blocks.append(f"<h3>{inner}</h3>")
+            elif name == "blockquote":
+                flush_inline()
+                inner = _sanitize_inline_html(child)
+                if inner:
+                    blocks.append(f"<blockquote><p>{inner}</p></blockquote>")
+            elif name == "table":
+                flush_inline()
+                tbl = _sanitize_table(child)
+                if tbl:
+                    blocks.append(tbl)
+            elif name in {"ul", "ol"}:
+                flush_inline()
+                items = []
+                for li in child.find_all("li", recursive=False):
+                    inner = _sanitize_inline_html(li)
+                    if inner:
+                        items.append(f"<li>{inner}</li>")
+                if items:
+                    blocks.append(f"<{name}>{''.join(items)}</{name}>")
+            elif name in {"div", "section", "article", "main"}:
+                flush_inline()
+                walk(child)
+            elif name == "br":
+                flush_inline()
+            else:
+                inner = _sanitize_inline_html(child)
+                if inner:
+                    inline_buf.append(inner + " ")
+
+        flush_inline()
+
+    walk(body_root)
+
+    # Filter boilerplate and duplicate chapter title at the very start
+    norm_title = _normalize_text(chapter_title).lower()
+    cleaned_blocks: list[str] = []
+    for idx, block in enumerate(blocks):
+        if block == "<hr/>":
+            # Avoid leading/consecutive <hr/>
+            if cleaned_blocks and cleaned_blocks[-1] != "<hr/>":
+                cleaned_blocks.append(block)
+            continue
+
+        plain = _normalize_text(BeautifulSoup(block, "lxml").get_text(" "))
+        if not plain:
+            continue
+        if BOILERPLATE_LINE_RE.search(plain) and len(plain) < 220:
+            continue
+        if idx == 0 and norm_title and plain.lower() == norm_title:
+            continue
+        cleaned_blocks.append(block)
+
+    while cleaned_blocks and cleaned_blocks[-1] == "<hr/>":
+        cleaned_blocks.pop()
+
+    return "\n".join(cleaned_blocks)
