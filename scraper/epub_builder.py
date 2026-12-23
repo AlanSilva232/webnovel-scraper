@@ -9,6 +9,7 @@ from pathlib import Path
 from ebooklib import epub
 from PIL import Image
 
+from scraper.cleaner import strip_boilerplate_html
 from scraper.models import ChapterContent, NovelInfo, safe_filename
 
 BOOK_CSS = """
@@ -232,7 +233,7 @@ def build_volume_epub(
     epub_chapters: list[epub.EpubHtml] = []
     for ch in chapters:
         esc_ch_title = html.escape(ch.title)
-        body = ch.html_body.strip() or "<p><em>(Conteúdo indisponível)</em></p>"
+        body = strip_boilerplate_html(ch.html_body, chapter_title=ch.title) or "<p><em>(Conteúdo indisponível)</em></p>"
         item = epub.EpubHtml(
             title=ch.title,
             file_name=f"chap_{ch.index:05d}.xhtml",

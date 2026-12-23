@@ -49,14 +49,21 @@ BOILERPLATE_LINE_RE = re.compile(
     r"^(?:"
     r"(?:previous|next)\s+chapter|"
     r"(?:cap[íi]tulo\s+anterior|pr[óo]ximo\s+cap[íi]tulo)|"
+    r"restore\s+scroll\s+position|"
+    r"restaurar\s+posi[çc][ãa]o\s+de\s+rolagem|"
+    r"share\s+(?:to|with)\s+your\s+friends|"
+    r"compartilhe\s+com\s+seus\s+amigos|"
+    r"(?:report|report\s+chapter|report\s+error|relat[óo]rio|denunciar|reportar)\s*\.?$|"
     r"read\s+(?:latest|more|free)\s+chapters?\s+at\b|"
     r"visit\s+\S+\s+for\s+(?:extra|more|latest)|"
     r"the\s+source\s+of\s+this\s+content\s+is\b|"
     r"this\s+(?:chapter|novel)\s+(?:is\s+)?(?:uploaded|hosted|stolen|pirated)\b|"
-    r"if\s+you\s+find\s+any\s+errors?\s*\(broken\s+links|"
+    r"if\s+you\s+find\s+any\s+errors?\b|"
+    r"se\s+voc[êe]\s+encontrar\s+algum\s+erro\b|"
     r"please\s+(?:report|bookmark|support\s+us\s+on\s+patreon)|"
     r"tip\s*:\s*you\s+can\s+use\s+left\s*,?\s*right\s+(?:keyboard\s+)?keys\s+to\s+browse\b|"
     r"tap\s+the\s+middle\s+of\s+the\s+screen\s+to\s+reveal\s+reading\s+options\b|"
+    r"dica\s*:\s*voc[êe]\s+pode\s+usar\s+as\s+teclas\s+de\s+seta|"
     r"leia\s+(?:mais|em)\s+https?://|"
     r"tradu[çc][ãa]o\s*:\s*.*revis[ãa]o\s*:$"
     r")",
@@ -175,6 +182,54 @@ def _split_br_blocks(container: Tag) -> list[str]:
     return [f"<p>{chunk}</p>" for chunk in chunks if chunk]
 
 
+def _titles_match(text_a: str, text_b: str) -> bool:
+    """Compare chapter titles ignoring minor separator differences like ':' vs '-'."""
+    a = re.sub(r"[\s:\-–—]+", " ", _normalize_text(text_a).lower()).strip()
+    b = re.sub(r"[\s:\-–—]+", " ", _normalize_text(text_b).lower()).strip()
+    return bool(a and b and a == b)
+
+
+def _filter_cleaned_blocks(blocks: list[str], chapter_title: str = "") -> list[str]:
+    """Remove boilerplate lines and leading duplicate chapter titles from serialized XHTML blocks."""
+    cleaned_blocks: list[str] = []
+    for block in blocks:
+        if block == "<hr/>":
+            if cleaned_blocks and cleaned_blocks[-1] != "<hr/>":
+                cleaned_blocks.append(block)
+            continue
+
+        plain = _normalize_text(BeautifulSoup(block, "lxml").get_text(" "))
+        if not plain:
+            continue
+        if BOILERPLATE_LINE_RE.search(plain) and len(plain) < 260:
+            continue
+        if not cleaned_blocks and chapter_title and _titles_match(plain, chapter_title):
+            continue
+        cleaned_blocks.append(block)
+
+    while cleaned_blocks and cleaned_blocks[-1] == "<hr/>":
+        cleaned_blocks.pop()
+    return cleaned_blocks
+
+
+def strip_boilerplate_html(html_body: str, chapter_title: str = "") -> str:
+    """Apply boilerplate and duplicate-title filtering to already-cleaned/cached chapter HTML."""
+    if not html_body or not html_body.strip():
+        return ""
+    soup = BeautifulSoup(html_body, "lxml")
+    root = soup.body if soup.body else soup
+    blocks: list[str] = []
+    for child in root.children:
+        if isinstance(child, Tag):
+            if child.name.lower() == "hr":
+                blocks.append("<hr/>")
+            else:
+                blocks.append(str(child))
+    if not blocks:
+        return html_body.strip()
+    return "\n".join(_filter_cleaned_blocks(blocks, chapter_title=chapter_title))
+
+
 def clean_chapter_html(container: Tag, chapter_title: str = "") -> str:
     """Clean raw scraped chapter container into clean XHTML blocks for EPUB."""
     root = copy.copy(container)
@@ -286,26 +341,5 @@ def clean_chapter_html(container: Tag, chapter_title: str = "") -> str:
 
     walk(body_root)
 
-    # Filter boilerplate and duplicate chapter title at the very start
-    norm_title = _normalize_text(chapter_title).lower()
-    cleaned_blocks: list[str] = []
-    for idx, block in enumerate(blocks):
-        if block == "<hr/>":
-            # Avoid leading/consecutive <hr/>
-            if cleaned_blocks and cleaned_blocks[-1] != "<hr/>":
-                cleaned_blocks.append(block)
-            continue
-
-        plain = _normalize_text(BeautifulSoup(block, "lxml").get_text(" "))
-        if not plain:
-            continue
-        if BOILERPLATE_LINE_RE.search(plain) and len(plain) < 220:
-            continue
-        if idx == 0 and norm_title and plain.lower() == norm_title:
-            continue
-        cleaned_blocks.append(block)
-
-    while cleaned_blocks and cleaned_blocks[-1] == "<hr/>":
-        cleaned_blocks.pop()
-
+    cleaned_blocks = _filter_cleaned_blocks(blocks, chapter_title=chapter_title)
     return "\n".join(cleaned_blocks)

@@ -9,6 +9,7 @@ from ebooklib import ITEM_DOCUMENT, epub
 from PIL import Image
 
 import baixar
+import gerar_epub
 import leitor
 from scraper.adapters import detect_adapter
 from scraper.adapters.base import make_soup
@@ -337,8 +338,13 @@ def test_cache_and_cli_end_to_end(tmp_path: Path, monkeypatch):
     )
 
     out_dir = tmp_path / "out"
-    code = baixar.main([novel_url, "--por-volume", "2", "--saida", str(out_dir)])
+    code = baixar.main([novel_url, "--por-volume", "2", "--epub", "--saida", str(out_dir)])
     assert code == 0
+
+    generated_html = sorted((out_dir / "Mini Novel" / "Leitor").glob("*.html"))
+    assert len(generated_html) == 2
+    assert generated_html[0].name == "Vol. 01 (Cap. 001-002).html"
+    assert generated_html[1].name == "Vol. 02 (Cap. 003-003).html"
 
     generated = sorted((out_dir / "Mini Novel").glob("*.epub"))
     assert len(generated) == 2
@@ -498,7 +504,7 @@ def test_cli_auto_translates_english_novel_and_caches(tmp_path: Path, monkeypatc
     )
 
     out_dir = tmp_path / "out_tr"
-    code = baixar.main([en_url, "--saida", str(out_dir)])
+    code = baixar.main([en_url, "--epub", "--saida", str(out_dir)])
     assert code == 0
 
     epubs = list((out_dir / "Dark Tower").glob("*.epub"))
@@ -524,7 +530,7 @@ def test_cli_auto_translates_english_novel_and_caches(tmp_path: Path, monkeypatc
     # Running with --sem-traduzir should keep English and NOT call translator at all
     tr_calls.clear()
     out_en = tmp_path / "out_en"
-    code3 = baixar.main([en_url, "--sem-traduzir", "--saida", str(out_en)])
+    code3 = baixar.main([en_url, "--sem-traduzir", "--epub", "--saida", str(out_en)])
     assert code3 == 0
     assert len(tr_calls) == 0
     book_en = epub.read_epub(str(next((out_en / "Dark Tower").glob("*.epub"))))
@@ -979,15 +985,72 @@ def test_leitor_cli_from_epub_and_baixar_html_flags(tmp_path: Path, monkeypatch)
         lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
     )
 
+    # Default baixar.main generates HTML first (no EPUB unless --epub is passed)
+    out_default = tmp_path / "out_default"
+    assert baixar.main([novel_url, "--saida", str(out_default)]) == 0
+    assert len(list((out_default / "Combo Novel").glob("*.epub"))) == 0
+    assert len(list((out_default / "Combo Novel" / "Leitor").glob("*.html"))) == 1
+
+    # With --epub, generates both HTML and EPUB
     out_both = tmp_path / "out_both"
-    assert baixar.main([novel_url, "--html", "--saida", str(out_both)]) == 0
+    assert baixar.main([novel_url, "--epub", "--saida", str(out_both)]) == 0
     assert len(list((out_both / "Combo Novel").glob("*.epub"))) == 1
     assert len(list((out_both / "Combo Novel" / "Leitor").glob("*.html"))) == 1
 
-    out_only_html = tmp_path / "out_only_html"
-    assert baixar.main([novel_url, "--apenas-html", "--saida", str(out_only_html)]) == 0
-    assert len(list((out_only_html / "Combo Novel").glob("*.epub"))) == 0
-    assert len(list((out_only_html / "Combo Novel" / "Leitor").glob("*.html"))) == 1
+    # With --apenas-epub, generates only EPUB
+    out_only_epub = tmp_path / "out_only_epub"
+    assert baixar.main([novel_url, "--apenas-epub", "--saida", str(out_only_epub)]) == 0
+    assert len(list((out_only_epub / "Combo Novel").glob("*.epub"))) == 1
+    assert len(list((out_only_epub / "Combo Novel" / "Leitor").glob("*.html"))) == 0
+
+
+def test_novelphoenix_ui_junk_stripped_on_scrape_and_cached_export_plus_html_edit_to_epub(tmp_path: Path):
+    # 1. Verify cached PT-BR chapter with Novel Phoenix footer/header junk gets stripped on HTML & EPUB export
+    novel = NovelInfo(
+        url="https://novelphoenix.com/novel/the-most-generous-master-ever",
+        title="The Most Generous Master Ever",
+        author="Author",
+        language="pt",
+    )
+    dirty_cached_ch = ChapterContent(
+        index=1,
+        title="Capítulo 1 - Um General Sem Exército",
+        url="https://novelphoenix.com/novel/the-most-generous-master-ever/chapter-1",
+        html_body=(
+            "<p>Restaurar posição de rolagem</p>\n"
+            "<h3>Capítulo 1: Um General Sem Exército</h3>\n"
+            "<p>Leste da Grande Desolação. Seita Reparação do Céu.</p>\n"
+            "<p>Compartilhe com seus amigos</p>\n"
+            "<p>Se você encontrar algum erro (conteúdo fora do padrão, redirecionamento de anúncios, links quebrados, etc.), informe-nos para que possamos corrigi-lo o mais rápido possível.</p>\n"
+            "<p>Relatório</p>"
+        ),
+    )
+
+    html_paths = build_novel_html_volumes(novel, [dirty_cached_ch], output_dir=tmp_path, chapters_per_volume=100)
+    html_text = html_paths[0].read_text(encoding="utf-8")
+    assert "Leste da Grande Desolação." in html_text
+    assert "Restaurar posição de rolagem" not in html_text
+    assert "Compartilhe com seus amigos" not in html_text
+    assert "Se você encontrar algum erro" not in html_text
+    assert "<p>Relatório</p>" not in html_text
+    assert "<h3>Capítulo 1: Um General Sem Exército</h3>" not in html_text
+
+    # 2. Simulate user editing the HTML manually and converting it to EPUB via gerar_epub.main
+    edited_text = html_text.replace("Seita Reparação do Céu.", "Seita da Restauração Celestial.")
+    html_paths[0].write_text(edited_text, encoding="utf-8")
+
+    code = gerar_epub.main([str(html_paths[0]), "--saida", str(tmp_path)])
+    assert code == 0
+
+    epubs = list((tmp_path / "The Most Generous Master Ever").glob("*.epub"))
+    assert len(epubs) == 1
+    book = epub.read_epub(str(epubs[0]))
+    chap_doc = next(i for i in book.get_items_of_type(ITEM_DOCUMENT) if i.get_name().startswith("chap_"))
+    content_str = chap_doc.get_content().decode("utf-8")
+    assert "Seita da Restauração Celestial." in content_str
+    assert "Compartilhe com seus amigos" not in content_str
+    assert "Relatório" not in content_str
+
 
 
 

@@ -36,7 +36,7 @@ console = Console()
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="baixar.py",
-        description="Baixa uma webnovel a partir do link, traduz automaticamente de EN para PT-BR e gera EPUBs em volumes.",
+        description="Baixa uma webnovel a partir do link, traduz automaticamente de EN para PT-BR e gera o Leitor HTML em volumes (e EPUB/Audiobook opcionais).",
     )
     parser.add_argument(
         "url",
@@ -121,12 +121,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--html",
         action="store_true",
-        help="Exporta também o leitor HTML local por volume (ideal para 'Ler em voz alta' do Microsoft Edge).",
+        help="Gera o leitor HTML local por volume (já vem ativado por padrão).",
+    )
+    parser.add_argument(
+        "--sem-html",
+        action="store_true",
+        help="Desativa a geração do leitor HTML local.",
     )
     parser.add_argument(
         "--apenas-html",
         action="store_true",
-        help="Exporta apenas o leitor HTML local por volume, sem gerar EPUB.",
+        help="Exporta apenas o leitor HTML local por volume, sem gerar EPUB nem áudio.",
+    )
+    parser.add_argument(
+        "--epub",
+        action="store_true",
+        help="Gera também os arquivos EPUB por volume junto com o HTML.",
+    )
+    parser.add_argument(
+        "--apenas-epub",
+        action="store_true",
+        help="Gera apenas os arquivos EPUB por volume (sem gerar HTML).",
     )
     parser.add_argument(
         "--voz",
@@ -239,8 +254,21 @@ def main(argv: list[str] | None = None) -> int:
         novel_output_dir = (output_root / safe_filename(novel.title, max_len=90)).resolve()
 
         want_audio = args.audio or args.apenas_audio
-        want_html = args.html or args.apenas_html
-        want_epub = not (args.apenas_audio or args.apenas_html)
+        if args.apenas_epub:
+            want_html = False
+            want_epub = True
+            want_audio = False
+        elif args.apenas_html:
+            want_html = True
+            want_epub = False
+            want_audio = False
+        elif args.apenas_audio:
+            want_html = False
+            want_epub = False
+            want_audio = True
+        else:
+            want_html = (not args.sem_html) or args.html
+            want_epub = args.epub
 
         info_table = Table(show_header=False, box=None, padding=(0, 1))
         info_table.add_row("[bold]Título:[/]", novel.title)
@@ -317,6 +345,17 @@ def main(argv: list[str] | None = None) -> int:
             if not chs or vnum in flushed_volumes:
                 return
             flushed_volumes.add(vnum)
+            if want_html:
+                hpaths = build_novel_html_volumes(
+                    novel=epub_novel,
+                    chapters=chs,
+                    output_dir=output_root,
+                    chapters_per_volume=args.por_volume,
+                )
+                generated_htmls.extend(hpaths)
+                for p in hpaths:
+                    size_kb = math.ceil(p.stat().st_size / 1024)
+                    console.print(f"[green]✓ Volume HTML salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
             if want_epub:
                 paths = build_novel_volumes(
                     novel=epub_novel,
@@ -329,17 +368,6 @@ def main(argv: list[str] | None = None) -> int:
                 for p in paths:
                     size_kb = math.ceil(p.stat().st_size / 1024)
                     console.print(f"[green]✓ Volume EPUB salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
-            if want_html:
-                hpaths = build_novel_html_volumes(
-                    novel=epub_novel,
-                    chapters=chs,
-                    output_dir=output_root,
-                    chapters_per_volume=args.por_volume,
-                )
-                generated_htmls.extend(hpaths)
-                for p in hpaths:
-                    size_kb = math.ceil(p.stat().st_size / 1024)
-                    console.print(f"[green]✓ Volume HTML salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
 
         progress = Progress(
             SpinnerColumn(),
@@ -460,13 +488,17 @@ def main(argv: list[str] | None = None) -> int:
                 if vnum not in flushed_volumes:
                     flush_volume(vnum)
 
-        if want_epub:
-            console.print(
-                f"\n[bold green]Pronto! {len(generated_epubs)} volume(s) EPUB salvos em:[/] {novel_output_dir}"
-            )
         if want_html:
             console.print(
-                f"[bold green]Leitor HTML pronto! {len(generated_htmls)} volume(s) salvos em:[/] {novel_output_dir / 'Leitor'}"
+                f"\n[bold green]Leitor HTML pronto! {len(generated_htmls)} volume(s) salvos em:[/] {novel_output_dir / 'Leitor'}"
+            )
+            if not want_epub:
+                console.print(
+                    "[dim]Dica: revise/edite os HTMLs se quiser e depois rode .\\gerar_epub.bat para gerar os arquivos EPUB.[/]"
+                )
+        if want_epub:
+            console.print(
+                f"[bold green]Pronto! {len(generated_epubs)} volume(s) EPUB salvos em:[/] {novel_output_dir}"
             )
 
         if want_audio:

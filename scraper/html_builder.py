@@ -3,8 +3,12 @@ from __future__ import annotations
 import html
 import json
 import math
+import re
 from pathlib import Path
 
+from bs4 import BeautifulSoup
+
+from scraper.cleaner import strip_boilerplate_html
 from scraper.models import ChapterContent, NovelInfo, safe_filename, slugify
 
 READER_CSS = """
@@ -289,7 +293,7 @@ def build_volume_html(
     for ch in chapters:
         anchor_id = f"cap-{ch.index}"
         esc_ch_title = html.escape(ch.title)
-        body = ch.html_body.strip() or "<p><em>(Conteúdo indisponível)</em></p>"
+        body = strip_boilerplate_html(ch.html_body, chapter_title=ch.title) or "<p><em>(Conteúdo indisponível)</em></p>"
         toc_items.append(f'          <li><a href="#{anchor_id}">{esc_ch_title}</a></li>')
         articles.append(
             f'      <article class="chapter" id="{anchor_id}">\n'
@@ -388,3 +392,59 @@ def build_novel_html_volumes(
         generated.append(out_path)
 
     return generated
+
+
+def load_chapters_from_html(html_path: Path) -> tuple[NovelInfo, list[ChapterContent]]:
+    """Read a locally edited volume HTML back into NovelInfo + ChapterContent list (for EPUB export)."""
+    raw = html_path.read_text(encoding="utf-8")
+    soup = BeautifulSoup(raw, "lxml")
+
+    html_tag = soup.find("html")
+    lang_raw = str(html_tag.get("lang") or "pt-BR").lower() if html_tag else "pt-br"
+    lang = "pt" if lang_raw.startswith("pt") else ("en" if lang_raw.startswith("en") else lang_raw)
+
+    h1 = soup.select_one("header h1") or soup.find("h1")
+    title = h1.get_text(" ", strip=True) if h1 else html_path.parent.parent.name
+
+    author = "Desconhecido"
+    meta = soup.select_one("header .book-meta")
+    if meta:
+        meta_txt = meta.get_text(" ", strip=True)
+        if "·" in meta_txt:
+            author = meta_txt.split("·", 1)[1].strip() or author
+
+    chapters: list[ChapterContent] = []
+    main_el = soup.find("main") or soup
+    fallback_idx = 0
+
+    for art in main_el.find_all("article"):
+        fallback_idx += 1
+        art_id = str(art.get("id") or "")
+        m = re.search(r"cap-(\d+)", art_id, re.IGNORECASE)
+        ch_index = int(m.group(1)) if m else fallback_idx
+
+        heading = art.find("h2")
+        ch_title = heading.get_text(" ", strip=True) if heading else f"Capítulo {ch_index}"
+        if heading:
+            heading.decompose()
+
+        body_html = "".join(str(c) for c in art.children).strip()
+        body_html = strip_boilerplate_html(body_html, chapter_title=ch_title)
+        chapters.append(
+            ChapterContent(
+                index=ch_index,
+                title=ch_title,
+                url=str(html_path),
+                html_body=body_html,
+            )
+        )
+
+    novel = NovelInfo(
+        url=str(html_path),
+        title=title,
+        author=author,
+        language=lang,
+        source="html",
+    )
+    return novel, chapters
+
