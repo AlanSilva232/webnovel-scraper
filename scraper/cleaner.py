@@ -70,6 +70,33 @@ BOILERPLATE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+ANTI_COPY_NOTICE_RE = re.compile(
+    r"(?:"
+    # EN: meta-reading warning mentioning Amazon/Kindle/paid store or piracy
+    r"\bif\s+you(?:'re|\s+are)\s+reading\s+this\b.{0,120}\b(?:amazon|kindle|apple\s+books|google\s+play|kobo|audible|paid\s+site|any\s+other\s+site|for\s+sale|stolen|pirated)\b|"
+    r"\bif\s+you\s+(?:found|find|bought|purchased|see)\s+this\s+(?:book|novel|story|chapter|work|content)\b.{0,120}\b(?:amazon|kindle|apple\s+books|google\s+play|kobo|audible|for\s+sale|paid\s+site|stolen|pirated)\b|"
+    r"\b(?:please\s+)?report\s+(?:this|the)\s+(?:book|novel|story|listing|seller|chapter|work)\b.{0,120}\b(?:amazon|kindle|apple\s+books|google\s+play|kobo|stolen|pirated|plagiar|unauthorized|for\s+sale|paid\s+site|dmca)\b|"
+    r"\b(?:stolen|pilfered|pirated|taken\s+without\s+permission|unauthorized\s+usage)\b.{0,120}\b(?:amazon|kindle|report)\b|"
+    # PT-BR: aviso anti-cópia pedindo para denunciar/reportar se encontrado na Amazon/Kindle ou site de venda
+    r"\bse\s+voc[êe]\s+(?:est[áa]\s+lendo|encontrou|encontrar|comprou|viu)\s+(?:isto|isso|este\s+livro|esta\s+(?:obra|hist[óo]ria|novel)|esse\s+(?:livro|cap[íi]tulo)|este\s+conte[úu]do)\b.{0,140}\b(?:amazon|kindle|apple\s+books|google\s+play|kobo|loja|venda|vendid[oa]|site\s+pago|outro\s+site|roubad[oa]|piratead[oa]|sem\s+autoriza[çc][ãa]o|denunci|report)\b|"
+    r"\b(?:por\s+favor,?\s+)?(?:denuncie|reporte)\s+(?:este|esse|esta|essa|o|a)\s+(?:livro|obra|novel|hist[óo]ria|cap[íi]tulo|an[úu]ncio|vendedor)\b.{0,140}\b(?:amazon|kindle|venda|vendid[oa]|site\s+pago|roubad[oa]|piratead[oa]|pl[áa]gio|sem\s+autoriza[çc][ãa]o)\b|"
+    r"\b(?:este|esse|esta|essa)?\s*(?:livro|obra|hist[óo]ria|conte[úu]do)\s+(?:foi\s+)?(?:roubad[oa]|piratead[oa]|copiad[oa])\b.{0,120}\b(?:amazon|kindle|denuncie|reporte)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+DIALOGUE_START_CHARS = ('"', "“", "”", "‘", "«", "—", "–", "-")
+
+
+def _is_anti_copy_notice(plain: str) -> bool:
+    if len(plain) >= 360:
+        return False
+    stripped = plain.lstrip()
+    if not stripped or stripped[0] in DIALOGUE_START_CHARS:
+        return False
+    return bool(ANTI_COPY_NOTICE_RE.search(stripped))
+
+
 ALLOWED_INLINE_TAGS = {"em", "i", "strong", "b", "u", "s", "del", "sup", "sub", "code", "br"}
 
 
@@ -202,6 +229,8 @@ def _filter_cleaned_blocks(blocks: list[str], chapter_title: str = "") -> list[s
         if not plain:
             continue
         if BOILERPLATE_LINE_RE.search(plain) and len(plain) < 260:
+            continue
+        if _is_anti_copy_notice(plain):
             continue
         if not cleaned_blocks and chapter_title and _titles_match(plain, chapter_title):
             continue

@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import os
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from typing import Callable
@@ -10,11 +11,20 @@ from typing import Callable
 import requests
 from bs4 import BeautifulSoup, Tag
 
+from scraper.http_client import AdaptivePacer
 from scraper.models import ChapterContent
 
 
 class TranslationError(Exception):
     """Raised when translation fails."""
+
+
+class _RateLimitError(RuntimeError):
+    """Internal rate-limit signal carrying optional Retry-After header."""
+
+    def __init__(self, message: str, retry_after: str | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _clean_line(text: str) -> str:
@@ -66,14 +76,16 @@ class GoogleWebTranslator(BaseTranslator):
         self,
         source: str = "auto",
         target: str = "pt",
-        max_batch_chars: int = 4000,
-        max_batch_items: int = 35,
-        delay: float = 0.6,
+        max_batch_chars: int = 4800,
+        max_batch_items: int = 60,
+        delay: float = 0.5,
+        max_delay: float = 30.0,
         max_retries: int = 4,
         timeout: int = 30,
         _backend: Callable[[str], str] | None = None,
         _batch_backend: Callable[[list[str]], list[str]] | None = None,
         _session: requests.Session | None = None,
+        _sleep_fn=None,
     ) -> None:
         self.source = source
         self.target = target
@@ -82,31 +94,41 @@ class GoogleWebTranslator(BaseTranslator):
         self.delay = max(0.0, delay)
         self.max_retries = max_retries
         self.timeout = timeout
-        self._last_call_at = 0.0
-        self._session = _session or requests.Session()
-        self._session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/131.0.0.0 Safari/537.36"
-                )
-            }
-        )
+        self._pacer = AdaptivePacer(base_delay=self.delay, max_delay=max_delay)
+        self._sleep = _sleep_fn or time.sleep
+        self._injected_session = _session
+        self._local = threading.local()
         self._single_backend = _backend
         self._batch_backend = _batch_backend
 
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    )
+                }
+            )
+            self._local.session = sess
+        return sess
+
+    @property
+    def current_delay(self) -> float:
+        return self._pacer.current_delay
+
     def _throttle(self) -> None:
-        if self.delay <= 0:
-            return
-        elapsed = time.monotonic() - self._last_call_at
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
-        self._last_call_at = time.monotonic()
+        self._pacer.wait(self._sleep)
 
     def _post_clients5_batch(self, texts: list[str]) -> list[str]:
         """Translate a list of paragraphs in ONE POST with exact 1-to-1 JSON alignment."""
-        resp = self._session.post(
+        resp = self._get_session().post(
             self.CLIENTS5_URL,
             params={
                 "client": "dict-chrome-ex",
@@ -116,8 +138,9 @@ class GoogleWebTranslator(BaseTranslator):
             data=[("q", t) for t in texts],
             timeout=self.timeout,
         )
-        if resp.status_code == 429:
-            raise RuntimeError("HTTP 429 Too Many Requests")
+        if resp.status_code in (429, 403):
+            ra = resp.headers.get("Retry-After") if hasattr(resp, "headers") and resp.headers else None
+            raise _RateLimitError(f"HTTP {resp.status_code} rate limit", retry_after=ra)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -138,7 +161,7 @@ class GoogleWebTranslator(BaseTranslator):
     def _post_gtx_joined(self, texts: list[str]) -> list[str]:
         """Fallback endpoint if clients5 fails."""
         joined = "\n\n".join(texts)
-        resp = self._session.post(
+        resp = self._get_session().post(
             self.GTX_URL,
             params={
                 "client": "gtx",
@@ -149,8 +172,9 @@ class GoogleWebTranslator(BaseTranslator):
             data={"q": joined},
             timeout=self.timeout,
         )
-        if resp.status_code == 429:
-            raise RuntimeError("HTTP 429 Too Many Requests")
+        if resp.status_code in (429, 403):
+            ra = resp.headers.get("Retry-After") if hasattr(resp, "headers") and resp.headers else None
+            raise _RateLimitError(f"HTTP {resp.status_code} rate limit", retry_after=ra)
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
 
@@ -193,19 +217,34 @@ class GoogleWebTranslator(BaseTranslator):
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
             try:
-                return self._post_clients5_batch(texts)
+                res = self._post_clients5_batch(texts)
+                self._pacer.on_success()
+                return res
             except Exception as exc:
                 last_err = exc
+                retry_after = getattr(exc, "retry_after", None)
                 # Try GTX fallback once before waiting on retry
                 try:
-                    return self._post_gtx_joined(texts)
-                except Exception:
-                    pass
+                    res = self._post_gtx_joined(texts)
+                    self._pacer.on_success()
+                    return res
+                except Exception as fb_exc:
+                    if retry_after is None:
+                        retry_after = getattr(fb_exc, "retry_after", None)
 
                 if attempt < self.max_retries:
-                    is_rate_limit = "429" in str(exc) or "too many" in str(exc).lower()
-                    wait = (5.0 * attempt) if is_rate_limit else min(2.0 * attempt, 8.0)
-                    time.sleep(wait)
+                    is_rate_limit = (
+                        isinstance(exc, _RateLimitError)
+                        or "429" in str(exc)
+                        or "403" in str(exc)
+                        or "too many" in str(exc).lower()
+                        or "rate limit" in str(exc).lower()
+                    )
+                    if is_rate_limit:
+                        wait = self._pacer.on_rate_limit(retry_after)
+                    else:
+                        wait = min(2.0 * attempt, 8.0)
+                    self._sleep(wait)
                     continue
 
         raise TranslationError(f"Erro no Google Tradutor: {last_err}")
@@ -414,9 +453,11 @@ class GeminiTranslator(BaseTranslator):
         model: str = "gemini-2.5-flash",
         max_chunk_chars: int = 7000,
         delay: float = 0.5,
+        max_delay: float = 30.0,
         max_retries: int = 3,
         timeout: int = 90,
         _session: requests.Session | None = None,
+        _sleep_fn=None,
     ) -> None:
         self.api_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
         if not self.api_key:
@@ -429,16 +470,26 @@ class GeminiTranslator(BaseTranslator):
         self.delay = max(0.0, delay)
         self.max_retries = max_retries
         self.timeout = timeout
-        self._session = _session or requests.Session()
-        self._last_call_at = 0.0
+        self._injected_session = _session
+        self._local = threading.local()
+        self._pacer = AdaptivePacer(base_delay=self.delay, max_delay=max_delay)
+        self._sleep = _sleep_fn or time.sleep
+
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
+
+    @property
+    def current_delay(self) -> float:
+        return self._pacer.current_delay
 
     def _throttle(self) -> None:
-        if self.delay <= 0:
-            return
-        elapsed = time.monotonic() - self._last_call_at
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
-        self._last_call_at = time.monotonic()
+        self._pacer.wait(self._sleep)
 
     def _redact_secret(self, text: str) -> str:
         if self.api_key and self.api_key in text:
@@ -464,7 +515,7 @@ class GeminiTranslator(BaseTranslator):
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
             try:
-                resp = self._session.post(
+                resp = self._get_session().post(
                     url,
                     json=payload,
                     headers=headers,
@@ -473,12 +524,13 @@ class GeminiTranslator(BaseTranslator):
             except Exception as exc:
                 last_err = exc
                 if attempt < self.max_retries:
-                    time.sleep(min(2.0 * attempt, 10.0))
+                    self._sleep(min(2.0 * attempt, 10.0))
                     continue
                 safe_msg = self._redact_secret(str(exc))
                 raise TranslationError(f"Erro de conexão com Gemini API: {safe_msg}") from None
 
             if resp.status_code == 200:
+                self._pacer.on_success()
                 data = resp.json()
                 try:
                     text = data["candidates"][0]["content"]["parts"][0]["text"]
@@ -487,8 +539,14 @@ class GeminiTranslator(BaseTranslator):
                     safe_data = self._redact_secret(str(data))
                     raise TranslationError(f"Resposta inesperada do Gemini: {safe_data}") from None
 
-            if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                time.sleep(min(3.0 * attempt, 15.0))
+            if resp.status_code in (429, 403) and attempt < self.max_retries:
+                ra = resp.headers.get("Retry-After") if hasattr(resp, "headers") and resp.headers else None
+                wait = self._pacer.on_rate_limit(ra)
+                self._sleep(wait)
+                continue
+
+            if resp.status_code in (500, 502, 503, 504) and attempt < self.max_retries:
+                self._sleep(min(3.0 * attempt, 15.0))
                 continue
 
             safe_body = self._redact_secret(resp.text[:300])
@@ -546,11 +604,11 @@ def create_translator(
     engine: str = "google",
     gemini_api_key: str | None = None,
     gemini_model: str = "gemini-2.5-flash",
-    delay: float = 0.6,
+    delay: float = 0.5,
 ) -> BaseTranslator:
     engine_norm = (engine or "google").strip().lower()
     if engine_norm == "google":
         return GoogleWebTranslator(delay=delay)
     if engine_norm == "gemini":
-        return GeminiTranslator(api_key=gemini_api_key, model=gemini_model, delay=max(delay, 0.5))
+        return GeminiTranslator(api_key=gemini_api_key, model=gemini_model, delay=delay)
     raise TranslationError(f"Motor de tradução desconhecido: {engine!r}. Use 'google' ou 'gemini'.")

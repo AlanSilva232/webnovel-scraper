@@ -24,8 +24,9 @@ from scraper.cache import NovelCache, cache_key_from_url
 from scraper.cleaner import clean_chapter_html
 from scraper.epub_builder import build_novel_volumes
 from scraper.html_builder import build_novel_html_volumes
+from scraper.http_client import AdaptivePacer, HttpClient
 from scraper.models import ChapterContent, ChapterRef, NovelInfo
-from scraper.translator import GeminiTranslator, GoogleWebTranslator, TranslationError
+from scraper.translator import GeminiTranslator, GoogleWebTranslator, TranslationError, create_translator
 
 
 class FakeHttp:
@@ -1050,6 +1051,288 @@ def test_novelphoenix_ui_junk_stripped_on_scrape_and_cached_export_plus_html_edi
     assert "Seita da Restauração Celestial." in content_str
     assert "Compartilhe com seus amigos" not in content_str
     assert "Relatório" not in content_str
+
+
+def test_adaptive_delay_backoff_retry_after_recovery_and_cli_forwarding(tmp_path: Path, monkeypatch):
+    # Default --delay stays 0.5s
+    assert baixar.parse_args([]).delay == 0.5
+
+    # create_translator honors passed delay for both engines
+    assert create_translator("google", delay=1.25).delay == 1.25
+    assert create_translator("gemini", gemini_api_key="k", delay=0.25).delay == 0.25
+
+    # AdaptivePacer: doubles up to 30s cap, respects Retry-After, and recovers after successes
+    pacer = AdaptivePacer(base_delay=0.5, max_delay=30.0, recovery_streak=3)
+    assert pacer.on_rate_limit() == 1.0
+    assert pacer.on_rate_limit() == 2.0
+    assert pacer.on_rate_limit(retry_after="7") == 7.0
+    assert pacer.on_rate_limit() == 14.0
+    assert pacer.on_rate_limit() == 28.0
+    assert pacer.on_rate_limit() == 30.0  # capped at 30s
+
+    # Recovers gradually after consecutive successes back to base_delay
+    for _ in range(40):
+        pacer.on_success()
+    assert pacer.current_delay == 0.5
+
+    # HttpClient backs off on 429 (with Retry-After) & 403 rate-limit, then recovers on 200s
+    class Resp:
+        def __init__(self, status_code: int, text: str = "", headers: dict | None = None):
+            self.status_code = status_code
+            self.text = text
+            self.headers = headers or {}
+            self.content = text.encode("utf-8")
+
+    responses = [
+        Resp(429, "Too many requests", {"Retry-After": "4"}),
+        Resp(403, "Rate limit exceeded"),
+        Resp(200, "<html>ok</html>"),
+        Resp(200, "<html>ok</html>"),
+        Resp(200, "<html>ok</html>"),
+        Resp(200, "<html>ok</html>"),
+    ]
+    sleeps: list[float] = []
+
+    class FakeHttpSession:
+        def request(self, **kwargs):
+            return responses.pop(0)
+
+        def close(self):
+            pass
+
+    client = HttpClient(delay=0.5, max_retries=4, _session=FakeHttpSession(), _sleep_fn=sleeps.append)
+    assert client.get("https://exemplo.com/cap-1") == "<html>ok</html>"
+    assert 4.0 in sleeps
+    assert 8.0 in sleeps  # doubled from 4.0 on the 403
+    # First 200 after a high spike (> 4s) already starts fast recovery (8.0 -> 4.0)
+    assert client.current_delay == 4.0
+    # More successes continue stepping delay down toward base_delay
+    client.get("https://exemplo.com/cap-2")
+    client.get("https://exemplo.com/cap-3")
+    client.get("https://exemplo.com/cap-4")
+    assert client.current_delay < 4.0
+
+    # GoogleWebTranslator uses adaptive backoff on 429 with Retry-After
+    tr_sleeps: list[float] = []
+
+    class TrResp:
+        def __init__(self, status_code: int, payload=None, headers: dict | None = None):
+            self.status_code = status_code
+            self._payload = payload
+            self.headers = headers or {}
+            self.text = str(payload or "")
+
+        def json(self):
+            return self._payload
+
+    tr_queue = [
+        TrResp(429, "limit", {"Retry-After": "6"}),  # clients5 429
+        TrResp(429, "limit", {"Retry-After": "6"}),  # gtx fallback 429
+        TrResp(200, ["Olá"]),                        # retry succeeds
+    ]
+
+    class FakeTrSession:
+        headers = {}
+
+        def post(self, *args, **kwargs):
+            return tr_queue.pop(0)
+
+    tr = GoogleWebTranslator(delay=0.5, max_retries=3, _session=FakeTrSession(), _sleep_fn=tr_sleeps.append)
+    assert tr.translate_text("Hello") == "Olá"
+    assert 6.0 in tr_sleeps
+    assert tr.current_delay == 3.0  # fast recovery from 6.0 spike after success
+
+    # CLI forwards --delay to create_translator
+    seen_delay: list[float] = []
+    en_url = "https://www.royalroad.com/fiction/777/speed-test"
+    pages = {
+        en_url: (
+            '<html lang="en"><head><script>window.chapters=[{"title":"Chapter 1","url":"/fiction/777/speed-test/chapter/1/c1"}];</script></head>'
+            '<body><div class="fic-title"><h1>Speed Test</h1><h4><a href="/u/1">Auth</a></h4></div></body></html>'
+        ),
+        "https://www.royalroad.com/fiction/777/speed-test/chapter/1/c1": (
+            '<html><body><div class="fic-header"><h1>Chapter 1</h1></div>'
+            '<div class="chapter-inner chapter-content"><p>A bright morning arrived over the valley.</p></div></body></html>'
+        ),
+    }
+    monkeypatch.setattr(baixar, "HttpClient", lambda delay=0.5: FakeHttp(get_map=pages))
+    monkeypatch.setattr(
+        baixar,
+        "NovelCache",
+        lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
+    )
+
+    def capture_translator(**kwargs):
+        seen_delay.append(kwargs["delay"])
+        return GoogleWebTranslator(delay=0, _backend=lambda t: f"PT:{t}")
+
+    monkeypatch.setattr(baixar, "create_translator", capture_translator)
+    assert baixar.main([en_url, "--delay", "1.75", "--saida", str(tmp_path / "out")]) == 0
+    assert seen_delay == [1.75]
+
+
+def test_cleaner_removes_anti_copy_amazon_kindle_notices_but_keeps_narrative():
+    raw = """
+    <div id="chapter-content">
+      <p>If you are reading this on Amazon, it was stolen. Please report the seller immediately.</p>
+      <p>Please report this book if you find it on Kindle or any other paid site.</p>
+      <p>Se você está lendo este livro na Amazon ou no Kindle, ele foi roubado. Por favor, denuncie!</p>
+      <p>Por favor, denuncie este livro se o encontrar à venda na Amazon ou em outro site pago.</p>
+      <p>“We need to send a report about the Amazon expedition before dawn,” Captain Lin said.</p>
+      <p>He filed his report after crossing the Amazon river and rested by the campfire.</p>
+      <p>— O relatório sobre a Amazônia chegou hoje cedo — disse o capitão.</p>
+    </div>
+    """
+    soup = BeautifulSoup(raw, "lxml")
+    cleaned = clean_chapter_html(soup.select_one("#chapter-content"))
+
+    # Anti-copy notices stripped
+    assert "stolen" not in cleaned
+    assert "Kindle" not in cleaned
+    assert "foi roubado" not in cleaned
+    assert "denuncie este livro" not in cleaned
+
+    # Legitimate narrative & dialogue preserved
+    assert "Amazon expedition before dawn" in cleaned
+    assert "crossing the Amazon river" in cleaned
+    assert "relatório sobre a Amazônia" in cleaned
+
+
+def test_novelphoenix_total_does_not_inflate_from_recommendations_or_synopsis():
+    # Case 1: No reliable total in novel info; synopsis/related/comments have big numbers -> stay at max linked (3)
+    url = "https://novelphoenix.com/novel/quiet-village"
+    html_no_meta_total = """
+    <html>
+      <body>
+        <h1>Quiet Village</h1>
+        <div class="synopsis">
+          <p>Inspired by 900 chapters of ancient chronicles and legends.</p>
+        </div>
+        <div class="chapters">
+          <a href="/novel/quiet-village/chapter-1">Chapter 1: Dawn</a>
+          <a href="/novel/quiet-village/chapter-2">Chapter 2: Noon</a>
+          <a href="/novel/quiet-village/chapter-3">Chapter 3: Dusk</a>
+        </div>
+        <aside class="recommended-novels">
+          <div>Other Epic Novel - 2500 chapters - Latest: Chapter 2500</div>
+        </aside>
+        <div class="comments">
+          <p>I already read 4000 chapters of another story!</p>
+        </div>
+      </body>
+    </html>
+    """
+    soup1 = make_soup(html_no_meta_total)
+    adapter = detect_adapter(url, soup1)
+    info1 = adapter.get_novel_info(url, soup1, FakeHttp())
+    assert len(info1.chapters) == 3
+    assert [c.index for c in info1.chapters] == [1, 2, 3]
+
+    # Case 2: Reliable total (12 chapters) inside .novel-meta + bigger number (3000 chapters) in related sidebar -> 12
+    html_with_meta = """
+    <html>
+      <body>
+        <div class="novel-header">
+          <h1>Quiet Village</h1>
+          <div class="novel-meta">
+            <span>Status: Ongoing</span>
+            <span>12 chapters</span>
+          </div>
+          <div class="synopsis"><p>Over 500 chapters of lore.</p></div>
+        </div>
+        <div class="chapters">
+          <a href="/novel/quiet-village/chapter-1">Chapter 1: Dawn</a>
+          <a href="/novel/quiet-village/chapter-2">Chapter 2: Noon</a>
+        </div>
+        <div class="related-novels">
+          <span>Mega Cultivation - 3000 chapters</span>
+        </div>
+      </body>
+    </html>
+    """
+    soup2 = make_soup(html_with_meta)
+    info2 = adapter.get_novel_info(url, soup2, FakeHttp())
+    assert len(info2.chapters) == 12
+    assert info2.chapters[-1].url == "https://novelphoenix.com/novel/quiet-village/chapter-12"
+
+
+def test_instalar_bat_fallback_and_python_version_check(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+
+    bat_path = Path(__file__).resolve().parent.parent / "instalar.bat"
+    bat_text = bat_path.read_text(encoding="utf-8")
+
+    # Must not use %errorlevel% inside parenthesized blocks and must enforce Python 3.10+
+    assert "%errorlevel%" not in bat_text.lower()
+    assert "(3, 10)" in bat_text
+    assert "goto try_python" in bat_text.lower()
+
+    # On Windows, simulate py.bat failing and python.bat reporting Python 3.9 -> fallback must trigger and reject 3.9
+    if sys.platform == "win32":
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        (fake_bin / "py.bat").write_text("@echo off\r\nexit /b 1\r\n", encoding="ascii")
+        (fake_bin / "python.bat").write_text(
+            "@echo off\r\nif \"%1\"==\"--version\" (\r\n  echo Python 3.9.13\r\n  exit /b 0\r\n)\r\nexit /b 1\r\n",
+            encoding="ascii",
+        )
+        # Copy instalar.bat into tmp_path so cd /d "%~dp0" stays isolated
+        test_bat = tmp_path / "instalar.bat"
+        test_bat.write_text(bat_text.replace("pause", "rem pause"), encoding="utf-8")
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin};{os.environ.get('SystemRoot', r'C:\\Windows')}\\System32"
+        proc = subprocess.run(
+            ["cmd.exe", "/c", str(test_bat)],
+            cwd=str(tmp_path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 1
+        assert "Python 3.9.13" in proc.stdout
+        assert "3.10" in proc.stdout
+
+
+def test_parallel_baixar_preserves_chapter_order_in_html(tmp_path: Path, monkeypatch):
+    novel_url = "https://exemplo.com/novel/parallel-order"
+    links_html = "\n".join(
+        f'<li class="wp-manga-chapter"><a href="/cap-{i}">Capítulo {i}</a></li>'
+        for i in range(1, 9)
+    )
+    pages = {
+        novel_url: (
+            f'<html lang="pt-BR"><body><div class="post-title"><h1>Parallel Order</h1></div>'
+            f'<div class="author-content"><a href="#">Autor</a></div>'
+            f'<div class="summary__content"><p>Sinopse.</p></div><ul>{links_html}</ul></body></html>'
+        )
+    }
+    for i in range(1, 9):
+        pages[f"https://exemplo.com/cap-{i}"] = (
+            f'<html><body><h1>Capítulo {i}</h1><div class="reading-content">'
+            f"<p>Conteúdo longo do capítulo número {i} garantindo que a ordenação paralela permaneça exatamente correta.</p>"
+            f"</div></body></html>"
+        )
+
+    monkeypatch.setattr(baixar, "HttpClient", lambda delay=0.5: FakeHttp(get_map=pages))
+    monkeypatch.setattr(
+        baixar,
+        "NovelCache",
+        lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
+    )
+
+    out_dir = tmp_path / "out_parallel"
+    assert baixar.main([novel_url, "--paralelo", "4", "--saida", str(out_dir)]) == 0
+
+    html_file = out_dir / "Parallel Order" / "Leitor" / "Vol. 01 (Cap. 001-008).html"
+    soup = BeautifulSoup(html_file.read_text(encoding="utf-8"), "lxml")
+    article_ids = [a["id"] for a in soup.select("main > article")]
+    assert article_ids == [f"cap-{i}" for i in range(1, 9)]
+
+
 
 
 

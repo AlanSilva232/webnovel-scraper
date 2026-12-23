@@ -3,6 +3,8 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -154,10 +156,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Velocidade da narração do audiobook, ex: +15%% ou 1.2x (padrão: +0%%).",
     )
     parser.add_argument(
+        "-p",
         "--paralelo",
         type=int,
-        default=3,
-        help="Capítulos narrados em paralelo no modo --audio (padrão: 3).",
+        default=4,
+        help="Capítulos processados em paralelo no download/tradução e no modo --audio (padrão: 4).",
     )
     parser.add_argument(
         "--apenas-listar",
@@ -239,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
                 engine=args.tradutor,
                 gemini_api_key=args.gemini_key,
                 gemini_model=args.gemini_modelo,
+                delay=args.delay,
             )
 
         if should_translate:
@@ -344,6 +348,7 @@ def main(argv: list[str] | None = None) -> int:
             chs = vol_buckets.get(vnum)
             if not chs or vnum in flushed_volumes:
                 return
+            chs = sorted(chs, key=lambda c: c.index)
             flushed_volumes.add(vnum)
             if want_html:
                 hpaths = build_novel_html_volumes(
@@ -380,93 +385,123 @@ def main(argv: list[str] | None = None) -> int:
             console=console,
         )
 
+        workers = max(1, args.paralelo)
         task_label = (
-            f"Baixando e traduzindo ({translator.engine_name})..."
+            f"Baixando e traduzindo ({translator.engine_name}, {workers}x)..."
             if translator
-            else "Baixando capítulos..."
+            else f"Baixando capítulos ({workers}x)..."
         )
+
+        stop_event = threading.Event()
+        blocked_notice: list[tuple[int, str]] = []
+        blocked_lock = threading.Lock()
+
+        def process_chapter(ch_ref):
+            if stop_event.is_set():
+                return ch_ref, None, None, False, False
+
+            # 1. If translating, check translated cache first
+            if translator and not args.forcar:
+                cached_tr = cache.load_chapter(
+                    ch_ref.index,
+                    expected_url=ch_ref.url,
+                    variant=translated_variant,
+                )
+                if cached_tr is not None:
+                    return ch_ref, cached_tr, None, True, False
+
+            # 2. Load original chapter from cache or scrape it
+            original_ch: ChapterContent | None = None
+            if not args.forcar:
+                original_ch = cache.load_chapter(ch_ref.index, expected_url=ch_ref.url)
+                if original_ch is not None and not translator:
+                    return ch_ref, original_ch, None, True, False
+
+            if original_ch is None:
+                if stop_event.is_set():
+                    return ch_ref, None, None, False, False
+                try:
+                    scraped = adapter.get_chapter(ch_ref, http)
+                    if not scraped.html_body:
+                        return ch_ref, None, "Conteúdo vazio", False, False
+                    cache.save_chapter(scraped)
+                    original_ch = scraped
+                except BlockedError as exc:
+                    stop_event.set()
+                    with blocked_lock:
+                        if not blocked_notice:
+                            blocked_notice.append((ch_ref.index, str(exc)))
+                    return ch_ref, None, str(exc), False, True
+                except (FetchError, Exception) as exc:
+                    return ch_ref, None, str(exc), False, False
+
+            # 3. Translate if enabled
+            if translator is not None:
+                if stop_event.is_set():
+                    return ch_ref, None, None, False, False
+                try:
+                    tr_ch = translator.translate_chapter(original_ch)
+                    cache.save_chapter(tr_ch, variant=translated_variant)
+                    return ch_ref, tr_ch, None, False, False
+                except TranslationError as exc:
+                    return ch_ref, None, f"Tradução: {exc}", False, False
+
+            return ch_ref, original_ch, None, False, False
 
         with progress:
             task = progress.add_task(task_label, total=len(selected_refs), ok=0, err=0)
-            for ch_ref in selected_refs:
-                vnum = ((ch_ref.index - 1) // args.por_volume) + 1
-                result_ch: ChapterContent | None = None
-                err_msg: str | None = None
 
-                # 1. If translating, check translated cache first
-                if translator and not args.forcar:
-                    cached_tr = cache.load_chapter(
-                        ch_ref.index,
-                        expected_url=ch_ref.url,
-                        variant=translated_variant,
-                    )
-                    if cached_tr is not None:
-                        result_ch = cached_tr
-                        cache_hits += 1
-
-                # 2. Load original chapter from cache or scrape it
-                if result_ch is None:
-                    original_ch: ChapterContent | None = None
-                    if not args.forcar:
-                        original_ch = cache.load_chapter(ch_ref.index, expected_url=ch_ref.url)
-                        if original_ch is not None and not translator:
-                            result_ch = original_ch
-                            cache_hits += 1
-
-                    if result_ch is None and original_ch is None:
-                        try:
-                            scraped = adapter.get_chapter(ch_ref, http)
-                            if not scraped.html_body:
-                                err_msg = "Conteúdo vazio"
-                            else:
-                                cache.save_chapter(scraped)
-                                original_ch = scraped
-                        except BlockedError as exc:
-                            console.print(f"\n[bold red]Bloqueado no capítulo {ch_ref.index}:[/] {exc}")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(process_chapter, ch_ref) for ch_ref in selected_refs]
+                for fut in as_completed(futures):
+                    ch_ref, result_ch, err_msg, was_cached, was_blocked = fut.result()
+                    if was_blocked:
+                        if blocked_notice:
+                            idx_b, msg_b = blocked_notice[0]
+                            console.print(f"\n[bold red]Bloqueado no capítulo {idx_b}:[/] {msg_b}")
                             console.print(
                                 "[yellow]Os capítulos já baixados foram salvos no cache. "
-                                "Salvando EPUB com o que foi baixado até agora...[/]"
+                                "Salvando volume com o que foi baixado até agora...[/]"
                             )
-                            break
-                        except (FetchError, Exception) as exc:
-                            err_msg = str(exc)
+                            blocked_notice.clear()
+                        for pending in futures:
+                            pending.cancel()
+                        break
 
-                    # 3. Translate if enabled and we got original content
-                    if result_ch is None and original_ch is not None:
-                        if translator is not None:
-                            try:
-                                tr_ch = translator.translate_chapter(original_ch)
-                                cache.save_chapter(tr_ch, variant=translated_variant)
-                                result_ch = tr_ch
-                            except TranslationError as exc:
-                                err_msg = f"Tradução: {exc}"
-                        else:
-                            result_ch = original_ch
+                    if stop_event.is_set() and result_ch is None and err_msg is None:
+                        continue
 
-                if result_ch is not None:
-                    downloaded.append(result_ch)
-                    vol_buckets.setdefault(vnum, []).append(result_ch)
-                    consecutive_failures = 0
-                else:
-                    failed.append((ch_ref.index, ch_ref.title, err_msg or "Erro desconhecido"))
-                    consecutive_failures += 1
-                    if len(failed) <= 3:
-                        console.print(f"[yellow]Falha no Cap. {ch_ref.index}:[/] {err_msg}")
+                    vnum = ((ch_ref.index - 1) // args.por_volume) + 1
+                    if was_cached:
+                        cache_hits += 1
 
-                vol_processed_counts[vnum] = vol_processed_counts.get(vnum, 0) + 1
-                progress.update(task, advance=1, ok=len(downloaded), err=len(failed))
+                    if result_ch is not None:
+                        downloaded.append(result_ch)
+                        vol_buckets.setdefault(vnum, []).append(result_ch)
+                        consecutive_failures = 0
+                    else:
+                        failed.append((ch_ref.index, ch_ref.title, err_msg or "Erro desconhecido"))
+                        consecutive_failures += 1
+                        if len(failed) <= 3:
+                            console.print(f"[yellow]Falha no Cap. {ch_ref.index}:[/] {err_msg}")
 
-                # Flush completed volume right away so EPUBs appear progressively in output/
-                if vol_processed_counts[vnum] >= vol_expected_counts[vnum]:
-                    flush_volume(vnum)
+                    vol_processed_counts[vnum] = vol_processed_counts.get(vnum, 0) + 1
+                    progress.update(task, advance=1, ok=len(downloaded), err=len(failed))
 
-                # Fail fast if the very first chapters all fail (avoid looping 500x on a broken site)
-                if len(downloaded) == 0 and consecutive_failures >= 5:
-                    console.print(
-                        "\n[bold red]Interrompido:[/] os 5 primeiros capítulos falharam em sequência. "
-                        "Confira o erro acima antes de continuar."
-                    )
-                    break
+                    if vol_processed_counts[vnum] >= vol_expected_counts[vnum]:
+                        flush_volume(vnum)
+
+                    if len(downloaded) == 0 and consecutive_failures >= 5:
+                        stop_event.set()
+                        console.print(
+                            "\n[bold red]Interrompido:[/] os 5 primeiros capítulos falharam em sequência. "
+                            "Confira o erro acima antes de continuar."
+                        )
+                        for pending in futures:
+                            pending.cancel()
+                        break
+
+        downloaded.sort(key=lambda c: c.index)
 
         if cache_hits:
             console.print(f"[dim]{cache_hits} capítulo(s) reaproveitado(s) do cache local.[/]")

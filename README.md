@@ -101,7 +101,8 @@ Ou manter no idioma original:
 | `-v`, `--por-volume` | Capítulos por volume HTML / EPUB / pasta de áudio | `100` |
 | `-i`, `--inicio` | Capítulo inicial | `1` |
 | `-f`, `--fim` | Capítulo final | último |
-| `-d`, `--delay` | Pausa em segundos entre requisições | `0.5` |
+| `-d`, `--delay` | Pausa base em segundos entre requisições (scraping e tradutor), com backoff adaptativo automático em 429/403 (até 30s, respeitando `Retry-After`) e recuperação rápida após sucessos | `0.5` |
+| `-p`, `--paralelo` | Capítulos baixados/traduzidos em paralelo (padrão `4`; use `--paralelo 1` se quiser sequencial) | `4` |
 | `-o`, `--saida` | Pasta de saída | `output` |
 | `--epub` | Gera também os arquivos EPUB junto com o HTML | desligado |
 | `--apenas-epub` | Gera apenas os EPUBs (sem HTML) | desligado |

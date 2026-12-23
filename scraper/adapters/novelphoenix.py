@@ -27,6 +27,28 @@ TOTAL_CHAPTERS_PATTERNS = (
     ),
 )
 
+NOVEL_INFO_SELECTORS = (
+    ".novel-meta",
+    ".novel-info",
+    ".novel-header",
+    ".novel-stats",
+    ".book-info",
+    ".book-meta",
+    ".header-stats",
+    ".info-meta",
+    ".stats",
+    ".meta-info",
+)
+
+EXCLUDED_TOTAL_AREA_RE = re.compile(
+    r"(?:^|[-_\s])("
+    r"related|recommend|recommended|similar|popular|trending|hot-novel|more-novel|"
+    r"also-like|you-may-like|sidebar|comment|comments|disqus|review|reviews|"
+    r"summary|synopsis|description|novel-description"
+    r")(?:$|[-_\s])",
+    re.IGNORECASE,
+)
+
 CHAPTER_HEADING_WITH_SUBTITLE_RE = re.compile(r"^Chapter\s+\d+\s*[:\-–—]\s*\S+", re.IGNORECASE)
 CHAPTER_HEADING_BARE_RE = re.compile(r"^Chapter\s+\d+\b", re.IGNORECASE)
 DUPLICATE_CHAPTER_PREFIX_RE = re.compile(
@@ -104,19 +126,77 @@ class NovelPhoenixAdapter(BaseAdapter):
         return by_num
 
     @staticmethod
-    def _detect_expected_total(soup: BeautifulSoup, by_num: dict[int, tuple[str, str]]) -> int:
-        candidates: list[int] = []
-        if by_num:
-            candidates.append(max(by_num.keys()))
+    def _is_in_excluded_area(node: Tag) -> bool:
+        for parent in (node, *node.parents):
+            if not isinstance(parent, Tag):
+                continue
+            if parent.name and parent.name.lower() in ("aside", "footer", "nav"):
+                return True
+            classes = parent.get("class") or []
+            if isinstance(classes, str):
+                classes = [classes]
+            combined = " ".join([*classes, str(parent.get("id") or "")]).strip()
+            if combined and EXCLUDED_TOTAL_AREA_RE.search(combined):
+                return True
+        return False
 
-        page_text = soup.get_text(" ", strip=True)
-        for pattern in TOTAL_CHAPTERS_PATTERNS:
-            for match in pattern.finditer(page_text):
-                val = int(match.group(1))
-                if 1 <= val <= 50000:
-                    candidates.append(val)
+    @classmethod
+    def _extract_meta_info_texts(cls, soup: BeautifulSoup) -> list[str]:
+        """Collect text only from the novel's own metadata/info area (never recommendations/synopsis/comments)."""
+        texts: list[str] = []
+        seen_ids: set[int] = set()
 
-        return max(candidates) if candidates else 0
+        def add_node_text(node: Tag) -> None:
+            if id(node) in seen_ids or cls._is_in_excluded_area(node):
+                return
+            seen_ids.add(id(node))
+            # Avoid reading nested synopsis/recommended blocks inside a broader header/info container
+            pieces: list[str] = []
+            for desc in node.descendants:
+                if isinstance(desc, Tag):
+                    continue
+                parent = desc.parent
+                if isinstance(parent, Tag) and cls._is_in_excluded_area(parent):
+                    continue
+                chunk = clean_whitespace(str(desc))
+                if chunk:
+                    pieces.append(chunk)
+            joined = " ".join(pieces).strip()
+            if joined:
+                texts.append(joined)
+
+        for sel in NOVEL_INFO_SELECTORS:
+            for node in soup.select(sel):
+                add_node_text(node)
+
+        # Fallback: compact siblings right near the main <h1> (status / chapter count / latest chapter)
+        if not texts:
+            h1 = soup.find("h1")
+            if h1 and h1.parent and isinstance(h1.parent, Tag) and h1.parent.name.lower() not in ("body", "html"):
+                for sib in h1.parent.find_all(["div", "ul", "dl", "p", "span"], recursive=False):
+                    if sib is h1 or cls._is_in_excluded_area(sib):
+                        continue
+                    txt = clean_whitespace(sib.get_text(" "))
+                    if txt and len(txt) <= 300:
+                        texts.append(txt)
+
+        return texts
+
+    @classmethod
+    def _detect_expected_total(cls, soup: BeautifulSoup, by_num: dict[int, tuple[str, str]]) -> int:
+        max_linked = max(by_num.keys()) if by_num else 0
+        meta_candidates: list[int] = []
+
+        for meta_text in cls._extract_meta_info_texts(soup):
+            for pattern in TOTAL_CHAPTERS_PATTERNS:
+                for match in pattern.finditer(meta_text):
+                    val = int(match.group(1))
+                    if 1 <= val <= 50000:
+                        meta_candidates.append(val)
+
+        if meta_candidates:
+            return max(max_linked, max(meta_candidates))
+        return max_linked
 
     def get_novel_info(self, url: str, soup: BeautifulSoup, http: HttpClient) -> NovelInfo:
         raw_title = (

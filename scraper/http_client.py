@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -71,35 +72,121 @@ def _looks_like_challenge(status_code: int, text: str) -> bool:
     return any(marker in lower for marker in CHALLENGE_MARKERS)
 
 
+class AdaptivePacer:
+    """Thread-safe adaptive rate limiter: stays fast at base_delay, backs off on 429/403, recovers quickly."""
+
+    def __init__(
+        self,
+        base_delay: float = 0.5,
+        max_delay: float = 30.0,
+        recovery_streak: int = 2,
+    ) -> None:
+        self.base_delay = max(0.0, float(base_delay))
+        self.max_delay = max(self.base_delay, float(max_delay))
+        self.recovery_streak = max(1, int(recovery_streak))
+        self.current_delay = self.base_delay
+        self._success_streak = 0
+        self._next_allowed_at = 0.0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def parse_retry_after(value: Any) -> float | None:
+        if value is None:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            secs = float(raw)
+            return secs if secs > 0 else None
+        except ValueError:
+            return None
+
+    def wait(self, sleep_fn=None) -> None:
+        with self._lock:
+            now = time.monotonic()
+            delay = self.current_delay
+            if delay <= 0 and self._next_allowed_at <= now:
+                return
+            scheduled = max(now, self._next_allowed_at)
+            wait_for = scheduled - now
+            self._next_allowed_at = scheduled + delay
+
+        if wait_for > 0:
+            (sleep_fn or time.sleep)(wait_for)
+
+    def on_success(self) -> None:
+        with self._lock:
+            if self.current_delay <= self.base_delay:
+                self._success_streak = 0
+                return
+            self._success_streak += 1
+            # Recover quickly from large spikes (> 4s), then steadily every recovery_streak successes
+            if self.current_delay > 4.0 or self._success_streak >= self.recovery_streak:
+                self._success_streak = 0
+                next_delay = max(self.base_delay, self.current_delay * 0.5)
+                if next_delay - self.base_delay < 0.05:
+                    next_delay = self.base_delay
+                self.current_delay = next_delay
+
+    def on_rate_limit(self, retry_after: Any = None) -> float:
+        with self._lock:
+            self._success_streak = 0
+            doubled = max(self.current_delay * 2.0, self.base_delay * 2.0, 1.0)
+            next_delay = min(self.max_delay, doubled)
+            ra = self.parse_retry_after(retry_after)
+            if ra is not None:
+                next_delay = min(self.max_delay, max(next_delay, ra))
+            self.current_delay = next_delay
+            return next_delay
+
+
 class HttpClient:
-    """HTTP client with browser-like TLS fingerprint (curl_cffi) and retries."""
+    """Thread-safe HTTP client with browser-like TLS fingerprint (curl_cffi) and adaptive retries."""
 
     def __init__(
         self,
         delay: float = 0.5,
         timeout: int = 25,
         max_retries: int = 3,
+        max_delay: float = 30.0,
+        _session: Any = None,
+        _sleep_fn=None,
     ) -> None:
         self.delay = max(0.0, delay)
         self.timeout = timeout
         self.max_retries = max_retries
-        self._last_request_at = 0.0
+        self._pacer = AdaptivePacer(base_delay=self.delay, max_delay=max_delay)
+        self._sleep = _sleep_fn or time.sleep
 
         self._ca_bundle = _ascii_ca_bundle()
-        self._use_cffi = HAS_CURL_CFFI
-        if self._use_cffi:
-            self._session: Any = cffi_requests.Session(impersonate="chrome")
-        else:
-            self._session = requests.Session()
-            self._session.headers.update(DEFAULT_HEADERS)
+        self._injected_session = _session
+        self._use_cffi = HAS_CURL_CFFI if _session is None else False
+        self._local = threading.local()
+        self._sessions: list[Any] = []
+        self._sessions_lock = threading.Lock()
+
+    def _get_session(self) -> Any:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            if self._use_cffi:
+                sess = cffi_requests.Session(impersonate="chrome")
+            else:
+                sess = requests.Session()
+                sess.headers.update(DEFAULT_HEADERS)
+            self._local.session = sess
+            with self._sessions_lock:
+                self._sessions.append(sess)
+        return sess
+
+    @property
+    def current_delay(self) -> float:
+        return self._pacer.current_delay
 
     def _throttle(self) -> None:
-        if self.delay <= 0:
-            return
-        elapsed = time.monotonic() - self._last_request_at
-        if elapsed < self.delay:
-            time.sleep(self.delay - elapsed)
-        self._last_request_at = time.monotonic()
+        self._pacer.wait(self._sleep)
 
     def _request(
         self,
@@ -120,7 +207,7 @@ class HttpClient:
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
             try:
-                resp = self._session.request(
+                resp = self._get_session().request(
                     method=method,
                     url=url,
                     headers=merged_headers,
@@ -133,7 +220,7 @@ class HttpClient:
             except Exception as exc:
                 last_err = exc
                 if attempt < self.max_retries:
-                    time.sleep(min(2.0 * attempt, 6.0))
+                    self._sleep(min(2.0 * attempt, 6.0))
                     continue
                 raise FetchError(f"Erro de conexão ao acessar {url}: {exc}") from exc
 
@@ -141,9 +228,14 @@ class HttpClient:
 
             if expect_bytes:
                 if status == 200:
+                    self._pacer.on_success()
                     return resp.content, resp.headers.get("Content-Type", "")
-                if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    time.sleep(min(2.0 * attempt, 8.0))
+                if status in (429, 403, 500, 502, 503, 504) and attempt < self.max_retries:
+                    if status in (429, 403):
+                        wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
+                    else:
+                        wait = min(2.0 * attempt, 8.0)
+                    self._sleep(wait)
                     continue
                 raise FetchError(f"HTTP {status} ao baixar mídia de {url}")
 
@@ -156,12 +248,16 @@ class HttpClient:
                 )
 
             if status == 200:
+                self._pacer.on_success()
                 return text
 
-            if status in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                retry_after = resp.headers.get("Retry-After")
-                wait = float(retry_after) if retry_after and retry_after.isdigit() else 2.0 * attempt
-                time.sleep(min(wait, 12.0))
+            if status in (429, 403) and attempt < self.max_retries:
+                wait = self._pacer.on_rate_limit(resp.headers.get("Retry-After"))
+                self._sleep(wait)
+                continue
+
+            if status in (500, 502, 503, 504) and attempt < self.max_retries:
+                self._sleep(min(2.0 * attempt, 12.0))
                 continue
 
             raise FetchError(f"HTTP {status} ao acessar {url}")
@@ -188,7 +284,15 @@ class HttpClient:
         return self._request("GET", url, headers=headers, expect_bytes=True)
 
     def close(self) -> None:
-        try:
-            self._session.close()
-        except Exception:
-            pass
+        if self._injected_session is not None:
+            try:
+                self._injected_session.close()
+            except Exception:
+                pass
+        with self._sessions_lock:
+            for sess in self._sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            self._sessions.clear()
