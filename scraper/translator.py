@@ -440,11 +440,20 @@ class GeminiTranslator(BaseTranslator):
             time.sleep(self.delay - elapsed)
         self._last_call_at = time.monotonic()
 
+    def _redact_secret(self, text: str) -> str:
+        if self.api_key and self.api_key in text:
+            return text.replace(self.api_key, "[REDACTED]")
+        return text
+
     def _generate(self, prompt: str) -> str:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self.model}:generateContent?key={self.api_key}"
+            f"{self.model}:generateContent"
         )
+        headers = {
+            "x-goog-api-key": self.api_key,
+            "Content-Type": "application/json",
+        }
         payload = {
             "systemInstruction": {"parts": [{"text": self.SYSTEM_INSTRUCTION}]},
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -455,13 +464,19 @@ class GeminiTranslator(BaseTranslator):
         for attempt in range(1, self.max_retries + 1):
             self._throttle()
             try:
-                resp = self._session.post(url, json=payload, timeout=self.timeout)
+                resp = self._session.post(
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.timeout,
+                )
             except Exception as exc:
                 last_err = exc
                 if attempt < self.max_retries:
                     time.sleep(min(2.0 * attempt, 10.0))
                     continue
-                raise TranslationError(f"Erro de conexão com Gemini API: {exc}") from exc
+                safe_msg = self._redact_secret(str(exc))
+                raise TranslationError(f"Erro de conexão com Gemini API: {safe_msg}") from None
 
             if resp.status_code == 200:
                 data = resp.json()
@@ -469,15 +484,18 @@ class GeminiTranslator(BaseTranslator):
                     text = data["candidates"][0]["content"]["parts"][0]["text"]
                     return self._strip_fences(text).strip()
                 except (KeyError, IndexError, TypeError) as exc:
-                    raise TranslationError(f"Resposta inesperada do Gemini: {data}") from exc
+                    safe_data = self._redact_secret(str(data))
+                    raise TranslationError(f"Resposta inesperada do Gemini: {safe_data}") from None
 
             if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
                 time.sleep(min(3.0 * attempt, 15.0))
                 continue
 
-            raise TranslationError(f"Gemini API retornou HTTP {resp.status_code}: {resp.text[:300]}")
+            safe_body = self._redact_secret(resp.text[:300])
+            raise TranslationError(f"Gemini API retornou HTTP {resp.status_code}: {safe_body}")
 
-        raise TranslationError(f"Falha ao traduzir com Gemini: {last_err}")
+        safe_last = self._redact_secret(str(last_err))
+        raise TranslationError(f"Falha ao traduzir com Gemini: {safe_last}")
 
     @staticmethod
     def _strip_fences(text: str) -> str:

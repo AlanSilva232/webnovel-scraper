@@ -173,16 +173,9 @@ class GenericAdapter(BaseAdapter):
             chapters=chapters,
         )
 
-    def extract_chapter_container(self, soup: BeautifulSoup) -> Tag | None:
-        # 1. Try known content selectors first
-        for sel in CONTENT_SELECTORS:
-            node = soup.select_one(sel)
-            if node:
-                text_len = len(clean_whitespace(node.get_text(" ")))
-                if text_len >= 200:
-                    return node
-
-        # 2. Heuristic DOM scoring: pick container with richest paragraph text & low link density
+    @staticmethod
+    def score_content_container(soup: BeautifulSoup) -> Tag | None:
+        """Heuristic DOM scoring: pick container with richest paragraph text & low link density."""
         best_node: Tag | None = None
         best_score = 0.0
 
@@ -213,3 +206,15 @@ class GenericAdapter(BaseAdapter):
                 best_node = candidate
 
         return best_node
+
+    def extract_chapter_container(self, soup: BeautifulSoup) -> Tag | None:
+        # 1. Try known content selectors first
+        for sel in CONTENT_SELECTORS:
+            node = soup.select_one(sel)
+            if node:
+                text_len = len(clean_whitespace(node.get_text(" ")))
+                if text_len >= 200:
+                    return node
+
+        # 2. Fall back to DOM scoring heuristic
+        return self.score_content_container(soup)

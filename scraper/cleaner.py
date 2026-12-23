@@ -55,6 +55,8 @@ BOILERPLATE_LINE_RE = re.compile(
     r"this\s+(?:chapter|novel)\s+(?:is\s+)?(?:uploaded|hosted|stolen|pirated)\b|"
     r"if\s+you\s+find\s+any\s+errors?\s*\(broken\s+links|"
     r"please\s+(?:report|bookmark|support\s+us\s+on\s+patreon)|"
+    r"tip\s*:\s*you\s+can\s+use\s+left\s*,?\s*right\s+(?:keyboard\s+)?keys\s+to\s+browse\b|"
+    r"tap\s+the\s+middle\s+of\s+the\s+screen\s+to\s+reveal\s+reading\s+options\b|"
     r"leia\s+(?:mais|em)\s+https?://|"
     r"tradu[çc][ãa]o\s*:\s*.*revis[ãa]o\s*:$"
     r")",

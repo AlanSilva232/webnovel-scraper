@@ -23,8 +23,9 @@ from rich.table import Table
 from scraper.adapters import detect_adapter
 from scraper.adapters.base import make_soup
 from scraper.audiobook import DEFAULT_VOICE, VOICE_ALIASES, generate_audiobook_volumes, normalize_rate, resolve_voice
-from scraper.cache import NovelCache
+from scraper.cache import NovelCache, cache_key_from_url
 from scraper.epub_builder import build_novel_volumes
+from scraper.html_builder import build_novel_html_volumes
 from scraper.http_client import BlockedError, FetchError, HttpClient
 from scraper.models import ChapterContent, safe_filename
 from scraper.translator import BaseTranslator, TranslationError, create_translator
@@ -116,6 +117,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--apenas-audio",
         action="store_true",
         help="Gera apenas o audiobook em MP3, sem criar os arquivos EPUB.",
+    )
+    parser.add_argument(
+        "--html",
+        action="store_true",
+        help="Exporta também o leitor HTML local por volume (ideal para 'Ler em voz alta' do Microsoft Edge).",
+    )
+    parser.add_argument(
+        "--apenas-html",
+        action="store_true",
+        help="Exporta apenas o leitor HTML local por volume, sem gerar EPUB.",
     )
     parser.add_argument(
         "--voz",
@@ -228,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
         novel_output_dir = (output_root / safe_filename(novel.title, max_len=90)).resolve()
 
         want_audio = args.audio or args.apenas_audio
-        want_epub = not args.apenas_audio
+        want_html = args.html or args.apenas_html
+        want_epub = not (args.apenas_audio or args.apenas_html)
 
         info_table = Table(show_header=False, box=None, padding=(0, 1))
         info_table.add_row("[bold]Título:[/]", novel.title)
@@ -241,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
             "[bold]Volumes:[/]",
             f"{est_volumes} volume(s) de até {args.por_volume} capítulos",
         )
+        if want_html:
+            info_table.add_row("[bold]Leitor HTML:[/]", f"Sim — {novel_output_dir / 'Leitor'}")
         if want_audio:
             info_table.add_row(
                 "[bold]Audiobook:[/]",
@@ -260,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
                 console.print(f"  {last.index:04d}. {last.title}")
             return 0
 
-        cache_key = f"{urlparse(url).netloc}-{novel.title}"
-        cache = NovelCache(cache_key)
+        cache_key = cache_key_from_url(url)
+        cache = NovelCache(cache_key, novel_url=url)
         cache.save_novel(novel)
 
         epub_novel = novel
@@ -293,26 +307,39 @@ def main(argv: list[str] | None = None) -> int:
             vol_expected_counts[vnum] = vol_expected_counts.get(vnum, 0) + 1
         vol_processed_counts: dict[int, int] = {}
         generated_epubs: list[Path] = []
+        generated_htmls: list[Path] = []
         flushed_volumes: set[int] = set()
 
         def flush_volume(vnum: int) -> None:
-            if not want_epub:
+            if not (want_epub or want_html):
                 return
             chs = vol_buckets.get(vnum)
             if not chs or vnum in flushed_volumes:
                 return
-            paths = build_novel_volumes(
-                novel=epub_novel,
-                chapters=chs,
-                output_dir=output_root,
-                chapters_per_volume=args.por_volume,
-                cover_bytes=cover_bytes,
-            )
             flushed_volumes.add(vnum)
-            generated_epubs.extend(paths)
-            for p in paths:
-                size_kb = math.ceil(p.stat().st_size / 1024)
-                console.print(f"[green]✓ Volume salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
+            if want_epub:
+                paths = build_novel_volumes(
+                    novel=epub_novel,
+                    chapters=chs,
+                    output_dir=output_root,
+                    chapters_per_volume=args.por_volume,
+                    cover_bytes=cover_bytes,
+                )
+                generated_epubs.extend(paths)
+                for p in paths:
+                    size_kb = math.ceil(p.stat().st_size / 1024)
+                    console.print(f"[green]✓ Volume EPUB salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
+            if want_html:
+                hpaths = build_novel_html_volumes(
+                    novel=epub_novel,
+                    chapters=chs,
+                    output_dir=output_root,
+                    chapters_per_volume=args.por_volume,
+                )
+                generated_htmls.extend(hpaths)
+                for p in hpaths:
+                    size_kb = math.ceil(p.stat().st_size / 1024)
+                    console.print(f"[green]✓ Volume HTML salvo:[/] {p.resolve()} [dim]({size_kb} KB)[/]")
 
         progress = Progress(
             SpinnerColumn(),
@@ -428,13 +455,18 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         # Flush any remaining partially downloaded volumes (e.g. after early stop/block)
-        if want_epub:
+        if want_epub or want_html:
             for vnum in sorted(vol_buckets):
                 if vnum not in flushed_volumes:
                     flush_volume(vnum)
 
+        if want_epub:
             console.print(
                 f"\n[bold green]Pronto! {len(generated_epubs)} volume(s) EPUB salvos em:[/] {novel_output_dir}"
+            )
+        if want_html:
+            console.print(
+                f"[bold green]Leitor HTML pronto! {len(generated_htmls)} volume(s) salvos em:[/] {novel_output_dir / 'Leitor'}"
             )
 
         if want_audio:

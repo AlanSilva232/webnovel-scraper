@@ -9,6 +9,7 @@ from ebooklib import ITEM_DOCUMENT, epub
 from PIL import Image
 
 import baixar
+import leitor
 from scraper.adapters import detect_adapter
 from scraper.adapters.base import make_soup
 from scraper.audiobook import (
@@ -18,9 +19,10 @@ from scraper.audiobook import (
     normalize_rate,
     resolve_voice,
 )
-from scraper.cache import NovelCache
+from scraper.cache import NovelCache, cache_key_from_url
 from scraper.cleaner import clean_chapter_html
 from scraper.epub_builder import build_novel_volumes
+from scraper.html_builder import build_novel_html_volumes
 from scraper.models import ChapterContent, ChapterRef, NovelInfo
 from scraper.translator import GeminiTranslator, GoogleWebTranslator, TranslationError
 
@@ -328,7 +330,11 @@ def test_cache_and_cli_end_to_end(tmp_path: Path, monkeypatch):
 
     fake_http = FakeHttp(get_map=pages)
     monkeypatch.setattr(baixar, "HttpClient", lambda delay=0.5: fake_http)
-    monkeypatch.setattr(baixar, "NovelCache", lambda key: NovelCache(key, base_dir=tmp_path / ".cache"))
+    monkeypatch.setattr(
+        baixar,
+        "NovelCache",
+        lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
+    )
 
     out_dir = tmp_path / "out"
     code = baixar.main([novel_url, "--por-volume", "2", "--saida", str(out_dir)])
@@ -396,13 +402,52 @@ def test_gemini_translator_requires_key_and_translates_html(monkeypatch):
             }
 
     class FakeSession:
-        def post(self, url, json=None, timeout=None):
+        def __init__(self):
+            self.last_url = ""
+            self.last_headers = {}
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            self.last_url = url
+            self.last_headers = headers or {}
             assert "gemini-2.5-flash:generateContent" in url
+            assert "super-secret-key" not in url
+            assert "?key=" not in url
+            assert self.last_headers.get("x-goog-api-key") == "super-secret-key"
             return FakeResp()
 
-    tr = GeminiTranslator(api_key="test-key", delay=0, _session=FakeSession())
+    session = FakeSession()
+    tr = GeminiTranslator(api_key="super-secret-key", delay=0, _session=session)
     result = tr.translate_html("<p>He opened the <em>door</em> silently.</p>")
     assert result == "<p>Ele abriu a <em>porta</em> silenciosamente.</p>"
+
+    # Ensure API key is redacted even if HTTP error body or network exception echoes it
+    class ErrorResp:
+        status_code = 400
+        text = "Invalid request with key super-secret-key"
+
+    class ErrorSession:
+        def post(self, url, json=None, headers=None, timeout=None):
+            return ErrorResp()
+
+    tr_err = GeminiTranslator(api_key="super-secret-key", delay=0, max_retries=1, _session=ErrorSession())
+    try:
+        tr_err.translate_text("Hello")
+        assert False, "Expected TranslationError on HTTP 400"
+    except TranslationError as exc:
+        assert "super-secret-key" not in str(exc)
+        assert "[REDACTED]" in str(exc)
+
+    class CrashSession:
+        def post(self, url, json=None, headers=None, timeout=None):
+            raise RuntimeError("Connection failed for super-secret-key")
+
+    tr_crash = GeminiTranslator(api_key="super-secret-key", delay=0, max_retries=1, _session=CrashSession())
+    try:
+        tr_crash.translate_text("Hello")
+        assert False, "Expected TranslationError on network failure"
+    except TranslationError as exc:
+        assert "super-secret-key" not in str(exc)
+        assert "[REDACTED]" in str(exc)
 
 
 def test_cli_auto_translates_english_novel_and_caches(tmp_path: Path, monkeypatch):
@@ -441,7 +486,11 @@ def test_cli_auto_translates_english_novel_and_caches(tmp_path: Path, monkeypatc
 
     fake_http = FakeHttp(get_map=pages)
     monkeypatch.setattr(baixar, "HttpClient", lambda delay=0.5: fake_http)
-    monkeypatch.setattr(baixar, "NovelCache", lambda key: NovelCache(key, base_dir=tmp_path / ".cache"))
+    monkeypatch.setattr(
+        baixar,
+        "NovelCache",
+        lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
+    )
     monkeypatch.setattr(
         baixar,
         "create_translator",
@@ -596,5 +645,350 @@ def test_audiobook_volume_folders_id3_tags_resume_and_epub_import(tmp_path: Path
     assert len(loaded_chs) == 3
     assert loaded_chs[0].index == 1
     assert loaded_cover is not None
+
+
+def test_novelphoenix_adapter_orders_complete_links_by_url_number():
+    url = "https://novelphoenix.com/novel/the-most-generous-master-ever"
+    html = """
+    <html>
+      <head>
+        <title>The Most Generous Master Ever - Novel Phoenix</title>
+        <meta property="og:image" content="https://novelphoenix.com/covers/master.jpg" />
+      </head>
+      <body>
+        <h1 class="novel-title">The Most Generous Master Ever</h1>
+        <div class="author">Author: Heavenly Pen</div>
+        <div class="summary"><p>A master who gives away priceless treasures.</p></div>
+        <ul class="chapters">
+          <li><a href="/novel/the-most-generous-master-ever/chapter-4">Chapter 4: Breakthrough</a></li>
+          <li><a href="/novel/the-most-generous-master-ever/chapter-2">Chapter 2: Disciple</a></li>
+          <li><a href="/novel/the-most-generous-master-ever/chapter-1">Chapter 1: System Awakens</a></li>
+          <li><a href="/novel/the-most-generous-master-ever/chapter-3">Chapter 3: Gift</a></li>
+          <li><a href="/novel/the-most-generous-master-ever/chapter-2">Chapter 2</a></li>
+        </ul>
+      </body>
+    </html>
+    """
+    soup = make_soup(html)
+    adapter = detect_adapter(url, soup)
+    assert adapter.name == "novelphoenix"
+
+    info = adapter.get_novel_info(url, soup, FakeHttp())
+    assert info.title == "The Most Generous Master Ever"
+    assert info.author == "Heavenly Pen"
+    assert info.language == "en"
+    assert info.cover_url == "https://novelphoenix.com/covers/master.jpg"
+    assert [c.index for c in info.chapters] == [1, 2, 3, 4]
+    assert [c.url for c in info.chapters] == [
+        "https://novelphoenix.com/novel/the-most-generous-master-ever/chapter-1",
+        "https://novelphoenix.com/novel/the-most-generous-master-ever/chapter-2",
+        "https://novelphoenix.com/novel/the-most-generous-master-ever/chapter-3",
+        "https://novelphoenix.com/novel/the-most-generous-master-ever/chapter-4",
+    ]
+    assert info.chapters[1].title == "Chapter 2: Disciple"
+
+
+def test_novelphoenix_adapter_fills_missing_chapters_up_to_total():
+    url = "https://www.novelphoenix.com/novel/cultivation-system-elder-edition"
+    html = """
+    <html>
+      <body>
+        <h1>Cultivation System: Elder Edition</h1>
+        <div class="novel-meta">
+          <span>1121 capítulos</span>
+          <span>Status: Completed</span>
+          <span>Último: <a href="/novel/cultivation-system-elder-edition/chapter-1121">Chapter 1121 Ending</a></span>
+        </div>
+        <div class="chapter-preview">
+          <a href="/novel/cultivation-system-elder-edition/chapter-1">Chapter 1: Heart-Stitching Art</a>
+          <a href="/novel/cultivation-system-elder-edition/chapter-2">Chapter 2: Second Step</a>
+          <a href="/novel/cultivation-system-elder-edition/chapter-1121">Chapter 1121 Ending</a>
+        </div>
+      </body>
+    </html>
+    """
+    soup = make_soup(html)
+    adapter = detect_adapter(url, soup)
+    assert adapter.name == "novelphoenix"
+
+    info = adapter.get_novel_info(url, soup, FakeHttp())
+    assert len(info.chapters) == 1121
+    # No duplicates and exact 1..1121 sequential URLs
+    assert len({c.url for c in info.chapters}) == 1121
+    assert info.chapters[0].title == "Chapter 1: Heart-Stitching Art"
+    assert info.chapters[0].url == "https://www.novelphoenix.com/novel/cultivation-system-elder-edition/chapter-1"
+    assert info.chapters[2].title == "Chapter 3"
+    assert info.chapters[2].url == "https://www.novelphoenix.com/novel/cultivation-system-elder-edition/chapter-3"
+    assert info.chapters[-1].index == 1121
+    assert info.chapters[-1].title == "Chapter 1121 Ending"
+    assert info.chapters[-1].url == "https://www.novelphoenix.com/novel/cultivation-system-elder-edition/chapter-1121"
+
+
+def test_novelphoenix_chapter_extraction_title_and_tip_removal():
+    ch_url = "https://novelphoenix.com/novel/light-fortress/chapter-1150"
+    ch_html = """
+    <html>
+      <head>
+        <title>Chapter 1150 - Light Fortress - Novel Phoenix</title>
+      </head>
+      <body>
+        <nav><a href="/novel/light-fortress">Light Fortress</a></nav>
+        <div class="chapter-content">
+          <h2>Chapter 1150: Siege of Dawn</h2>
+          <p>The fortress gates glowed with golden runes as the enemy army marched closer across the valley.</p>
+          <p>Inside the command hall, the commander raised his blade and gave the final order to the defenders.</p>
+          <p>Tip: You can use left, right keyboard keys to browse between chapters. Tap the middle of the screen to reveal Reading Options.</p>
+        </div>
+      </body>
+    </html>
+    """
+    http = FakeHttp(get_map={ch_url: ch_html})
+    adapter = detect_adapter(ch_url, make_soup(ch_html))
+    assert adapter.name == "novelphoenix"
+
+    ch = adapter.get_chapter(ChapterRef(index=1150, title="Chapter 1150", url=ch_url), http)
+    assert ch.title == "Chapter 1150: Siege of Dawn"
+    assert "golden runes" in ch.html_body
+    assert "command hall" in ch.html_body
+    assert "Tip: You can use left" not in ch.html_body
+    assert "Reading Options" not in ch.html_body
+    assert "Reading Options" not in html_to_speech_text(ch.html_body, title=ch.title)
+
+    # Also test title derivation when body has no Chapter N: heading
+    ch_html_no_heading = """
+    <html>
+      <head>
+        <title>Chapter 1150 - Light Fortress - Novel Phoenix</title>
+      </head>
+      <body>
+        <nav><a href="/novel/light-fortress">Light Fortress</a></nav>
+        <div class="chapter-content">
+          <p>First paragraph of the siege with enough characters to be recognized as the main text container cleanly.</p>
+          <p>Second paragraph describing the shields locking together along the battlement wall under the grey sky.</p>
+        </div>
+      </body>
+    </html>
+    """
+    ch2 = adapter.get_chapter(
+        ChapterRef(index=1150, title="Chapter 1150", url=ch_url),
+        FakeHttp(get_map={ch_url: ch_html_no_heading}),
+    )
+    assert ch2.title == "Chapter 1150"
+    assert ch2.title.lower().count("chapter 1150") == 1
+
+
+def test_detect_adapter_routing_preserves_existing_sites():
+    empty_soup = make_soup("<html><body></body></html>")
+    assert detect_adapter("https://novelphoenix.com/novel/foo", empty_soup).name == "novelphoenix"
+    assert detect_adapter("https://www.novelphoenix.com/novel/foo", empty_soup).name == "novelphoenix"
+    assert detect_adapter("https://www.royalroad.com/fiction/1/foo", empty_soup).name == "royalroad"
+    assert detect_adapter("https://www.scribblehub.com/series/1/foo/", empty_soup).name == "scribblehub"
+    assert detect_adapter("https://novelmania.com.br/novels/foo", empty_soup).name == "novelmania"
+    assert detect_adapter("https://novelbin.me/novel-book/foo", empty_soup).name == "novelfull"
+    assert detect_adapter("https://www.lightnovelworld.co/novel/foo", empty_soup).name == "lightnovelpub"
+    assert detect_adapter("https://random-blog.example/story/foo", empty_soup).name == "generic"
+
+
+def test_stable_url_cache_key_legacy_reuse_and_no_title_collision(tmp_path: Path):
+    base = tmp_path / ".cache"
+
+    # 1. Legacy cache saved under old host-title key with original + translated chapter
+    url_a = "https://www.royalroad.com/fiction/117531/cultivation-system-elder-edition"
+    legacy_cache = NovelCache("www.royalroad.com-Old Displayed Title", base_dir=base)
+    legacy_cache.save_novel(
+        NovelInfo(url=url_a, title="Old Displayed Title", language="en")
+    )
+    legacy_cache.save_chapter(
+        ChapterContent(index=1, title="Ch 1", url=f"{url_a}/ch1", html_body="<p>Original EN</p>")
+    )
+    legacy_cache.save_chapter(
+        ChapterContent(index=1, title="Cap 1", url=f"{url_a}/ch1", html_body="<p>Traduzido PT</p>"),
+        variant="pt_google",
+    )
+
+    # Opening with new URL-based key (even without www and with query params, and a changed title)
+    # must reuse the existing legacy folder and preserve both original and translated chapters
+    url_a_variant = "https://royalroad.com/fiction/117531/cultivation-system-elder-edition/?ref=home#top"
+    reused = NovelCache(cache_key_from_url(url_a_variant), base_dir=base, novel_url=url_a_variant)
+    assert reused.root == legacy_cache.root
+    assert reused.load_chapter(1).html_body == "<p>Original EN</p>"
+    assert reused.load_chapter(1, variant="pt_google").html_body == "<p>Traduzido PT</p>"
+
+    # 2. Same novel with a new URL-based cache reuses cache even if displayed title changes
+    url_same = "https://novelphoenix.com/novel/reborn-mage"
+    c1 = NovelCache(cache_key_from_url(url_same), base_dir=base, novel_url=url_same)
+    c1.save_novel(NovelInfo(url=url_same, title="Reborn Mage", language="en"))
+    c1.save_chapter(ChapterContent(index=1, title="Ch 1", url=f"{url_same}/chapter-1", html_body="<p>Hello</p>"))
+
+    c2 = NovelCache(cache_key_from_url(url_same + "/"), base_dir=base, novel_url=url_same + "/")
+    assert c2.root == c1.root
+    assert c2.load_chapter(1).html_body == "<p>Hello</p>"
+
+    # 3. Two different novels with the SAME title on the SAME host never collide
+    url_n1 = "https://novelphoenix.com/novel/shadow-king-1"
+    url_n2 = "https://novelphoenix.com/novel/shadow-king-2"
+    cache_n1 = NovelCache(cache_key_from_url(url_n1), base_dir=base, novel_url=url_n1)
+    cache_n1.save_novel(NovelInfo(url=url_n1, title="Shadow King", language="en"))
+    cache_n1.save_chapter(ChapterContent(index=1, title="Ch 1", url=f"{url_n1}/chapter-1", html_body="<p>Novel 1</p>"))
+
+    cache_n2 = NovelCache(cache_key_from_url(url_n2), base_dir=base, novel_url=url_n2)
+    cache_n2.save_novel(NovelInfo(url=url_n2, title="Shadow King", language="en"))
+    cache_n2.save_chapter(ChapterContent(index=1, title="Ch 1", url=f"{url_n2}/chapter-1", html_body="<p>Novel 2</p>"))
+
+    assert cache_n1.root != cache_n2.root
+    assert cache_n1.load_chapter(1).html_body == "<p>Novel 1</p>"
+    assert cache_n2.load_chapter(1).html_body == "<p>Novel 2</p>"
+
+
+def test_html_builder_generates_semantic_volumes_with_toc_and_no_external_resources(tmp_path: Path):
+    novel = NovelInfo(
+        url="https://exemplo.com/novel/leitor-teste",
+        title="Crônicas do Leitor",
+        author="Autor Teste",
+        language="pt",
+    )
+    chapters = [
+        ChapterContent(
+            index=i,
+            title=f"Capítulo {i} - Título {i}",
+            url=f"https://exemplo.com/cap-{i}",
+            html_body=(
+                f"<p>Texto principal do <em>capítulo {i}</em> com <strong>ênfase</strong>.</p>\n"
+                f"<blockquote><p>Citação do capítulo {i}.</p></blockquote>\n"
+                f"<table><tr><th>Atributo</th><th>Valor</th></tr><tr><td>Nível</td><td>{i}</td></tr></table>"
+            ),
+        )
+        for i in range(1, 6)
+    ]
+
+    html_paths = build_novel_html_volumes(
+        novel=novel,
+        chapters=chapters,
+        output_dir=tmp_path,
+        chapters_per_volume=3,
+    )
+
+    assert len(html_paths) == 2
+    assert html_paths[0].parent == tmp_path / "Crônicas do Leitor" / "Leitor"
+    assert html_paths[0].name == "Vol. 01 (Cap. 001-003).html"
+    assert html_paths[1].name == "Vol. 02 (Cap. 004-005).html"
+
+    raw_vol1 = html_paths[0].read_text(encoding="utf-8")
+    soup = BeautifulSoup(raw_vol1, "lxml")
+
+    # Semantic lang & self-contained CSS
+    assert soup.find("html")["lang"] == "pt-BR"
+    style_text = soup.find("style").string or ""
+    assert "max-width: 720px" in style_text
+    assert "prefers-color-scheme" in style_text
+
+    # Zero external resources (no external links, scripts, images, or http URLs)
+    assert soup.find_all("link") == []
+    assert soup.find_all("img") == []
+    for sc in soup.find_all("script"):
+        assert not sc.has_attr("src")
+    assert "http://" not in raw_vol1
+    assert "https://" not in raw_vol1
+
+    # Closed <details> TOC at top with ordered anchor links
+    details = soup.find("details")
+    assert details is not None
+    assert not details.has_attr("open")
+    toc_links = [a["href"] for a in details.select("a[href]")]
+    assert toc_links == ["#cap-1", "#cap-2", "#cap-3"]
+
+    # Static articles in exact order, preserving formatting and without mid-story buttons
+    main = soup.find("main")
+    assert main is not None
+    assert main.find_all("button") == []
+    articles = main.find_all("article", recursive=False)
+    assert [a["id"] for a in articles] == ["cap-1", "cap-2", "cap-3"]
+    assert [a.find("h2").get_text(strip=True) for a in articles] == [
+        "Capítulo 1 - Título 1",
+        "Capítulo 2 - Título 2",
+        "Capítulo 3 - Título 3",
+    ]
+    assert "<em>capítulo 1</em>" in str(articles[0])
+    assert "<strong>ênfase</strong>" in str(articles[0])
+    assert "<blockquote><p>Citação do capítulo 1.</p></blockquote>" in str(articles[0])
+    assert "<table>" in str(articles[0])
+
+
+def test_leitor_cli_from_epub_and_baixar_html_flags(tmp_path: Path, monkeypatch):
+    # 1. Generate HTML directly from an existing EPUB via leitor.main (zero network)
+    novel = NovelInfo(
+        url="https://exemplo.com/novel/de-epub",
+        title="Novel do EPUB",
+        author="Escritor",
+        language="pt",
+    )
+    chapters = [
+        ChapterContent(
+            index=i,
+            title=f"Capítulo {i}",
+            url=f"https://exemplo.com/cap-{i}",
+            html_body=f"<p>Conteúdo estático do capítulo {i}.</p>",
+        )
+        for i in range(1, 4)
+    ]
+    epubs = build_novel_volumes(novel, chapters, output_dir=tmp_path / "epubs", chapters_per_volume=10)
+    html_out = tmp_path / "html_from_epub"
+    code = leitor.main([str(epubs[0]), "--por-volume", "2", "--saida", str(html_out)])
+    assert code == 0
+
+    exported = sorted((html_out / "Novel do EPUB" / "Leitor").glob("*.html"))
+    assert [p.name for p in exported] == [
+        "Vol. 01 (Cap. 001-002).html",
+        "Vol. 02 (Cap. 003-003).html",
+    ]
+    assert "Conteúdo estático do capítulo 1." in exported[0].read_text(encoding="utf-8")
+
+    # 2. baixar.main with --html and --apenas-html
+    novel_url = "https://exemplo.com/novel/combo"
+    novel_html = """
+    <html lang="pt-BR">
+      <body>
+        <div class="post-title"><h1>Combo Novel</h1></div>
+        <div class="author-content"><a href="#">Autor</a></div>
+        <div class="summary__content"><p>Sinopse.</p></div>
+        <ul>
+          <li class="wp-manga-chapter"><a href="/cap-1">Capítulo 1</a></li>
+          <li class="wp-manga-chapter"><a href="/cap-2">Capítulo 2</a></li>
+        </ul>
+      </body>
+    </html>
+    """
+    pages = {
+        novel_url: novel_html,
+        "https://exemplo.com/cap-1": (
+            '<html><body><h1>Capítulo 1</h1><div class="reading-content">'
+            "<p>Primeiro capítulo completo com texto longo o suficiente para passar na extração de conteúdo do adaptador.</p>"
+            "</div></body></html>"
+        ),
+        "https://exemplo.com/cap-2": (
+            '<html><body><h1>Capítulo 2</h1><div class="reading-content">'
+            "<p>Segundo capítulo completo com texto longo o suficiente para passar na extração de conteúdo do adaptador.</p>"
+            "</div></body></html>"
+        ),
+    }
+    fake_http = FakeHttp(get_map=pages)
+    monkeypatch.setattr(baixar, "HttpClient", lambda delay=0.5: fake_http)
+    monkeypatch.setattr(
+        baixar,
+        "NovelCache",
+        lambda key, novel_url=None: NovelCache(key, base_dir=tmp_path / ".cache", novel_url=novel_url),
+    )
+
+    out_both = tmp_path / "out_both"
+    assert baixar.main([novel_url, "--html", "--saida", str(out_both)]) == 0
+    assert len(list((out_both / "Combo Novel").glob("*.epub"))) == 1
+    assert len(list((out_both / "Combo Novel" / "Leitor").glob("*.html"))) == 1
+
+    out_only_html = tmp_path / "out_only_html"
+    assert baixar.main([novel_url, "--apenas-html", "--saida", str(out_only_html)]) == 0
+    assert len(list((out_only_html / "Combo Novel").glob("*.epub"))) == 0
+    assert len(list((out_only_html / "Combo Novel" / "Leitor").glob("*.html"))) == 1
+
+
 
 

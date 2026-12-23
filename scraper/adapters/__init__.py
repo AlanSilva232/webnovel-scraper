@@ -8,6 +8,7 @@ from scraper.adapters.lightnovelpub import LightNovelPubAdapter
 from scraper.adapters.madara import MadaraAdapter
 from scraper.adapters.novelfull import NovelFullAdapter
 from scraper.adapters.novelmania import NovelManiaAdapter
+from scraper.adapters.novelphoenix import NovelPhoenixAdapter
 from scraper.adapters.royalroad import RoyalRoadAdapter
 from scraper.adapters.scribblehub import ScribbleHubAdapter
 
@@ -15,6 +16,7 @@ ADAPTERS: list[BaseAdapter] = [
     RoyalRoadAdapter(),
     ScribbleHubAdapter(),
     NovelManiaAdapter(),
+    NovelPhoenixAdapter(),
     LightNovelPubAdapter(),
     NovelFullAdapter(),
     MadaraAdapter(),
