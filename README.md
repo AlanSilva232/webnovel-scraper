@@ -60,6 +60,22 @@ Você também pode passar um HTML específico ou já gerar HTML + EPUB de uma ve
 .\leitor.bat "output\Minha Novel\Minha Novel - Vol. 01 (Cap. 001-100).epub"
 ```
 
+## Procurar atualizações das novels
+
+Para checar se saíram capítulos novos em todas as novels que você já baixou (usando os links salvos no `.cache/` — e buscando automaticamente pelo nome nos sites suportados se não houver link ou se o link salvo ficar fora do ar):
+
+```powershell
+.\atualizar.bat
+```
+
+Ele mostra uma tabela com quantos capítulos você tem, quantos há no site e pergunta quais você quer atualizar (reaproveitando o cache antigo para baixar apenas os capítulos novos e regenerar só o volume atualizado).
+
+Opções úteis do `atualizar.bat`:
+- `.\atualizar.bat --baixar` — baixa todos os capítulos novos automaticamente sem perguntar
+- `.\atualizar.bat --apenas-checar` — só mostra a tabela de novidades e sai
+- `.\atualizar.bat --buscar "Nome da Novel"` — procura uma novel pelo nome nos sites suportados e mostra quantos capítulos cada site tem
+- `.\atualizar.bat --epub` — gera também o EPUB ao atualizar
+
 ## Audiobook em MP3 (opcional)
 
 ```powershell

@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 from ebooklib import ITEM_DOCUMENT, epub
 from PIL import Image
 
+import atualizar
 import baixar
 import gerar_epub
 import leitor
@@ -24,9 +25,15 @@ from scraper.cache import NovelCache, cache_key_from_url
 from scraper.cleaner import clean_chapter_html
 from scraper.epub_builder import build_novel_volumes
 from scraper.html_builder import build_novel_html_volumes
-from scraper.http_client import AdaptivePacer, BlockedError, HttpClient
+from scraper.http_client import AdaptivePacer, BlockedError, FetchError, HttpClient
 from scraper.models import ChapterContent, ChapterRef, NovelInfo
 from scraper.translator import GeminiTranslator, GoogleWebTranslator, TranslationError, create_translator
+from scraper.updater import (
+    TrackedNovel,
+    check_novel_update,
+    discover_tracked_novels,
+    volume_start_for_update,
+)
 
 
 class FakeHttp:
@@ -1375,6 +1382,156 @@ def test_cloudflare_429_retries_with_backoff_instead_of_aborting():
         assert False, "Expected BlockedError on HTTP 403 Cloudflare challenge"
     except BlockedError:
         pass
+
+
+def test_updater_discovers_cached_and_output_novels_and_checks_saved_url(tmp_path: Path):
+    cache_base = tmp_path / ".cache"
+    out_base = tmp_path / "output"
+
+    # 1. Cached novel with saved URL and 2 chapters downloaded locally
+    url = "https://novelphoenix.com/novel/star-blade"
+    c = NovelCache(cache_key_from_url(url), base_dir=cache_base, novel_url=url)
+    c.save_novel(NovelInfo(url=url, title="Star Blade", author="Auth", language="en", source="novelphoenix"))
+    c.save_chapter(ChapterContent(index=1, title="Ch 1", url=f"{url}/chapter-1", html_body="<p>One</p>"))
+    c.save_chapter(ChapterContent(index=2, title="Ch 2", url=f"{url}/chapter-2", html_body="<p>Two</p>"))
+
+    # 2. Output-only novel without cache / without URL
+    orphan_dir = out_base / "Lost Chronicle" / "Leitor"
+    orphan_dir.mkdir(parents=True)
+    (orphan_dir / "Vol. 01 (Cap. 001-050).html").write_text("<html></html>", encoding="utf-8")
+
+    tracked = discover_tracked_novels(cache_dir=cache_base, output_dir=out_base, library_file=tmp_path / "none.json")
+    by_title = {n.title: n for n in tracked}
+    assert "Star Blade" in by_title
+    assert by_title["Star Blade"].url == url
+    assert by_title["Star Blade"].last_local_index == 2
+    assert "Lost Chronicle" in by_title
+    assert by_title["Lost Chronicle"].url == ""
+    assert by_title["Lost Chronicle"].last_local_index == 50
+
+    # Check saved URL with 4 chapters remotely -> +2 updates
+    remote_html_4 = """
+    <html><body>
+      <div class="novel-header"><h1>Star Blade</h1><div class="novel-meta"><span>4 chapters</span></div></div>
+      <a href="/novel/star-blade/chapter-1">Chapter 1</a>
+      <a href="/novel/star-blade/chapter-4">Chapter 4</a>
+    </body></html>
+    """
+    res_up = check_novel_update(by_title["Star Blade"], FakeHttp(get_map={url: remote_html_4}))
+    assert res_up.status == "has_updates"
+    assert res_up.remote_chapters == 4
+    assert res_up.new_chapters == 2
+    assert res_up.found_via_search is False
+
+    # Check saved URL with 2 chapters remotely -> up to date
+    remote_html_2 = """
+    <html><body>
+      <div class="novel-header"><h1>Star Blade</h1><div class="novel-meta"><span>2 chapters</span></div></div>
+      <a href="/novel/star-blade/chapter-1">Chapter 1</a>
+      <a href="/novel/star-blade/chapter-2">Chapter 2</a>
+    </body></html>
+    """
+    res_ok = check_novel_update(by_title["Star Blade"], FakeHttp(get_map={url: remote_html_2}))
+    assert res_ok.status == "up_to_date"
+    assert res_ok.new_chapters == 0
+
+    # Volume boundary alignment for incremental updates
+    assert volume_start_for_update(0, 100) == 1
+    assert volume_start_for_update(50, 100) == 1
+    assert volume_start_for_update(100, 100) == 101
+    assert volume_start_for_update(151, 100) == 101
+
+
+def test_updater_fallback_searches_supported_sites_when_url_missing_or_unavailable():
+    class MissingAwareHttp(FakeHttp):
+        def get(self, url: str, headers=None, params=None) -> str:
+            if url in self.get_map:
+                return self.get_map[url]
+            raise FetchError(f"HTTP 404 ao acessar {url}")
+
+    # Case A: Novel has NO saved URL -> finds via NovelPhoenix slug probe
+    phoenix_url = "https://novelphoenix.com/novel/lost-chronicle"
+    phoenix_html = """
+    <html><body>
+      <div class="novel-header">
+        <h1>Lost Chronicle</h1>
+        <div class="novel-meta"><span>120 chapters</span></div>
+      </div>
+      <a href="/novel/lost-chronicle/chapter-1">Chapter 1</a>
+    </body></html>
+    """
+    http_a = MissingAwareHttp(get_map={phoenix_url: phoenix_html})
+    orphan = TrackedNovel(title="Lost Chronicle", url="", local_chapters=50, last_local_index=50)
+    res_a = check_novel_update(orphan, http_a)
+    assert res_a.status == "has_updates"
+    assert res_a.found_via_search is True
+    assert res_a.resolved_url == phoenix_url
+    assert res_a.resolved_source == "novelphoenix"
+    assert res_a.remote_chapters == 120
+    assert res_a.new_chapters == 70
+
+    # Case B: Saved URL fails (404) -> falls back to NovelFull search and finds 15 chapters
+    dead_url = "https://deadsite.example/novel/iron-mage"
+    nf_search = "https://novelfull.net/search?keyword=Iron+Mage"
+    nf_novel = "https://novelfull.net/iron-mage.html"
+    nf_ajax = "https://novelfull.net/ajax/chapter-archive?novelId=iron-mage"
+    nf_chapters = "".join(
+        f'<li><a href="/iron-mage/chapter-{i}.html">Chapter {i}</a></li>' for i in range(1, 16)
+    )
+    http_b = MissingAwareHttp(
+        get_map={
+            nf_search: f'<html><body><div class="list-novel"><h3 class="novel-title"><a href="{nf_novel}">Iron Mage</a></h3></div></body></html>',
+            nf_novel: '<html><body><h3 class="title">Iron Mage</h3><div id="rating" data-novel-id="iron-mage"></div><div class="books"><div class="book"></div></div></body></html>',
+            nf_ajax: f'<ul class="list-chapter">{nf_chapters}</ul>',
+        }
+    )
+    broken = TrackedNovel(title="Iron Mage", url=dead_url, local_chapters=10, last_local_index=10)
+    res_b = check_novel_update(broken, http_b)
+    assert res_b.status == "has_updates"
+    assert res_b.found_via_search is True
+    assert res_b.resolved_url == nf_novel
+    assert res_b.resolved_source == "novelfull"
+    assert res_b.remote_chapters == 15
+    assert res_b.new_chapters == 5
+
+
+def test_atualizar_cli_check_and_auto_download_offline(tmp_path: Path, monkeypatch):
+    cache_base = tmp_path / ".cache"
+    out_base = tmp_path / "output"
+    url = "https://novelphoenix.com/novel/jade-path"
+
+    c = NovelCache(cache_key_from_url(url), base_dir=cache_base, novel_url=url)
+    c.save_novel(NovelInfo(url=url, title="Jade Path", author="Auth", language="en", source="novelphoenix"))
+    c.save_chapter(ChapterContent(index=102, title="Ch 102", url=f"{url}/chapter-102", html_body="<p>Old</p>"))
+
+    remote_html = """
+    <html><body>
+      <div class="novel-header"><h1>Jade Path</h1><div class="novel-meta"><span>110 chapters</span></div></div>
+      <a href="/novel/jade-path/chapter-1">Chapter 1</a>
+    </body></html>
+    """
+    monkeypatch.setattr(atualizar, "HttpClient", lambda delay=0.5: FakeHttp(get_map={url: remote_html}))
+
+    # 1. --apenas-checar exits 0 without invoking baixar.main
+    launched: list[list[str]] = []
+    monkeypatch.setattr(atualizar.baixar, "main", lambda argv: (launched.append(argv) or 0))
+
+    rc1 = atualizar.main(
+        ["--apenas-checar", "--cache-dir", str(cache_base), "--saida", str(out_base), "--biblioteca", str(tmp_path / "b.json")]
+    )
+    assert rc1 == 0
+    assert launched == []
+
+    # 2. --baixar triggers baixar.main starting at volume boundary 101 (so Vol. 02 stays complete)
+    rc2 = atualizar.main(
+        ["--baixar", "--cache-dir", str(cache_base), "--saida", str(out_base), "--biblioteca", str(tmp_path / "b.json")]
+    )
+    assert rc2 == 0
+    assert len(launched) == 1
+    assert launched[0][0] == url
+    assert "--inicio" in launched[0]
+    assert launched[0][launched[0].index("--inicio") + 1] == "101"
+
 
 
 
